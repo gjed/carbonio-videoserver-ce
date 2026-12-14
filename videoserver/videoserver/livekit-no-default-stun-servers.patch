@@ -1,9 +1,9 @@
 --- a/pkg/service/roommanager.go
 +++ b/pkg/service/roommanager.go
 @@ -30,7 +30,6 @@
-
+ 
  	"github.com/pkg/errors"
-
+ 
 -	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
  	"github.com/livekit/protocol/auth"
  	"github.com/livekit/protocol/codecs/mime"
@@ -11,7 +11,7 @@
 @@ -1101,12 +1100,10 @@
  		tlsOnly = false
  	}
-
+ 
 -	hasSTUN := false
  	if r.config.TURN.Enabled {
  		var urls []string
@@ -31,15 +31,15 @@
  					Urls:       urls,
 @@ -1132,7 +1128,6 @@
  	}
-
+ 
  	if len(rtcConf.TURNServers) > 0 {
 -		hasSTUN = true
  		for _, s := range r.config.RTC.TURNServers {
  			if tlsOnly && s.Protocol != "tls" {
  				continue
-@@ -1183,12 +1178,7 @@
+@@ -1183,13 +1178,8 @@
  	}
-
+ 
  	if len(rtcConf.STUNServers) > 0 {
 -		hasSTUN = true
  		iceServers = append(iceServers, iceServerForStunServers(r.config.RTC.STUNServers))
@@ -50,3 +50,4 @@
 -	}
  	return iceServers
  }
+ 

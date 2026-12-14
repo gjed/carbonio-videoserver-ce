@@ -18,7 +18,7 @@ repos:
       - id: check-yaml
         args: [--allow-multiple-documents]
       - id: end-of-file-fixer
-        exclude: &generated-files "^THIRDPARTIES$|^videoserver/videoserver/PKGBUILD$"
+        exclude: &generated-files "^THIRDPARTIES$|^videoserver/videoserver/PKGBUILD$|\\.patch$"
       - id: trailing-whitespace
         args: [--markdown-linebreak-ext=md]
         exclude: *generated-files
