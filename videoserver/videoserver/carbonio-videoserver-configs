@@ -4,8 +4,8 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Writes the LiveKit key file from Consul, the name of its key to livekit-webhook.env and the node IP to livekit.env
-# when that file is missing, and removes the Consul token drop-in that older setups wrote
+# Writes the LiveKit key file from Consul and the node IP to livekit.env when that file is missing,
+# and removes the Consul token drop-in that older setups wrote
 
 set -e
 
@@ -14,7 +14,6 @@ LIVEKIT_CONF_DIR="${LIVEKIT_CONF_DIR:-/etc/carbonio/videoserver}"
 LIVEKIT_CFG="${LIVEKIT_CONF_DIR}/livekit.yaml"
 LIVEKIT_KEYS="${LIVEKIT_CONF_DIR}/livekit-keys.yaml"
 LIVEKIT_ENV="${LIVEKIT_CONF_DIR}/livekit.env"
-LIVEKIT_WEBHOOK_ENV="${LIVEKIT_CONF_DIR}/livekit-webhook.env"
 JANUS_CFG="${JANUS_CFG:-/etc/janus/janus.jcfg}"
 TOKEN_DROPIN="${TOKEN_DROPIN:-/etc/systemd/system/carbonio-videoserver.service.d/override.conf}"
 SYSTEMD_RUNTIME_DIR="${SYSTEMD_RUNTIME_DIR:-/run/systemd/system}"
@@ -80,11 +79,6 @@ read_node_ip() {
 
 env_node_ip() {
   sed -n 's/^[[:space:]]*NODE_IP=//p' "$LIVEKIT_ENV" | tail -n 1 | tr -d "\"' \t"
-}
-
-webhook_env_file() {
-  printf '%s\n' "# Written by carbonio-videoserver setup: the key of ${LIVEKIT_KEYS} that signs the LiveKit webhooks" \
-    "LIVEKIT_WEBHOOK_API_KEY=$(sed -n 's/^\([A-Za-z0-9_-]\{1,\}\): "[^"]\{1,\}"$/\1/p' "$LIVEKIT_KEYS" | head -n 1)"
 }
 
 env_file() {
@@ -155,7 +149,6 @@ else
   write_atomically "$LIVEKIT_KEYS" 640 root:videoserver printf '%s: "%s"\n' "$API_KEY" "$API_SECRET"
 fi
 unset API_SECRET
-write_atomically "$LIVEKIT_WEBHOOK_ENV" 600 root:root webhook_env_file
 
 YAML_NODE_IP=$(read_node_ip) || YAML_NODE_IP=""
 if [[ -e "$LIVEKIT_ENV" ]]; then

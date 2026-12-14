@@ -21,9 +21,9 @@ export SYSTEMD_RUNTIME_DIR="$TEST_DIR/run-systemd"
 LIVEKIT_CFG="$LIVEKIT_CONF_DIR/livekit.yaml"
 LIVEKIT_KEYS="$LIVEKIT_CONF_DIR/livekit-keys.yaml"
 LIVEKIT_ENV="$LIVEKIT_CONF_DIR/livekit.env"
-LIVEKIT_WEBHOOK_ENV="$LIVEKIT_CONF_DIR/livekit-webhook.env"
 UNIT="$REPO_ROOT/videoserver/videoserver/carbonio-videoserver.service"
 HCL_TEMPLATE_FILE="$REPO_ROOT/videoserver/videoserver/carbonio-videoserver-template.hcl"
+WRAPPER="$REPO_ROOT/videoserver/videoserver/start-livekit-server"
 KV_API_KEY="carbonio-videoserver/livekit/api-key"
 KV_API_SECRET="carbonio-videoserver/livekit/api-secret"
 cp "$SHIPPED_CFG" "$LIVEKIT_CFG"
@@ -157,7 +157,7 @@ if grep -Eq '^(prometheus|prometheus_port|development|debug_handler|redis):|stun
   fail "livekit.yaml enables Prometheus, development mode, Redis, STUN/TURN servers or a UDP mux"
 fi
 
-# Webhooks go to the sidecar upstream towards carbonio-ws-collaboration; the key name comes from livekit-webhook.env.
+# Webhooks go to the sidecar upstream towards carbonio-ws-collaboration; the start wrapper names the signing key.
 WEBHOOK_URLS=$(awk '/^[^[:space:]#]/ { wh = ($0 == "webhook:") } wh && /^[[:space:]]+- / { print $2 }' "$SHIPPED_CFG" | paste -sd ' ' -)
 [[ "$WEBHOOK_URLS" == "http://127.0.0.1:20001/videoserver/webhooks" ]] || fail "webhook.urls is '$WEBHOOK_URLS'"
 ! grep -Eq '^[[:space:]]*api_key:' "$SHIPPED_CFG" || fail "livekit.yaml names an API key"
@@ -165,7 +165,10 @@ UPSTREAM=$(awk '/destination_name/ { ws = ($0 ~ /"carbonio-ws-collaboration"/) }
   ws && /local_bind_address/ { gsub(/"/, "", $3); addr = $3 }
   ws && /local_bind_port/ { print addr ":" $3; exit }' "$HCL_TEMPLATE_FILE")
 [[ "$UPSTREAM" == 127.0.0.1:20001 ]] || fail "carbonio-ws-collaboration upstream is '$UPSTREAM', the webhook URL needs 127.0.0.1:20001"
-assert_line "$UNIT" 'EnvironmentFile=/etc/carbonio/videoserver/livekit-webhook.env'
+assert_line "$UNIT" 'ExecStart=/usr/libexec/carbonio-videoserver/start-livekit-server --config /etc/carbonio/videoserver/livekit.yaml'
+[[ "$(grep -c '^EnvironmentFile=' "$UNIT")" -eq 1 ]] || fail "the unit needs a file other than livekit.env to start"
+grep -Eq '"\$\{pkgdir\}/usr/libexec/carbonio-videoserver/start-livekit-server"' "$PKGBUILD" || fail "PKGBUILD does not install the start wrapper"
+[[ -x "$WRAPPER" ]] || fail "start-livekit-server is not executable"
 
 # First run: a key pair is created in Consul without a race and written to the key file; livekit.env gets the public IP.
 YAML_INODE=$(file_inode "$LIVEKIT_CFG")
@@ -189,13 +192,37 @@ assert_line "$LIVEKIT_ENV" 'NODE_IP=203.0.113.7'
 assert_contains <(printf '%s' "$OUT") "LiveKit node IP: 203.0.113.7 (public address detected with ifconfig.me), written to $LIVEKIT_ENV"
 [[ "$(file_mode "$LIVEKIT_ENV")" == 644 ]] || fail "livekit.env has mode $(file_mode "$LIVEKIT_ENV")"
 grep -q "^root:root .*/livekit.env.tmp" "$STUB_CHOWNS" || fail "livekit.env not given to root:root"
-assert_line "$LIVEKIT_WEBHOOK_ENV" "LIVEKIT_WEBHOOK_API_KEY=$API_KEY"
-[[ "$(grep -vc '^#' "$LIVEKIT_WEBHOOK_ENV")" -eq 1 ]] || fail "livekit-webhook.env has more than the key line"
-[[ "$(file_mode "$LIVEKIT_WEBHOOK_ENV")" == 600 ]] || fail "livekit-webhook.env has mode $(file_mode "$LIVEKIT_WEBHOOK_ENV")"
-grep -q "^root:root .*/livekit-webhook.env.tmp" "$STUB_CHOWNS" || fail "livekit-webhook.env not given to root:root"
 ! grep -Fq -- "$API_KEY" <<<"$OUT" || fail "api key name printed"
 assert_yaml_is_shipped
 [[ "$(file_inode "$LIVEKIT_CFG")" == "$YAML_INODE" ]] || fail "livekit.yaml was replaced"
+
+# The start wrapper names the key of the key file in the environment, prints nothing and passes its arguments.
+cat >"$TEST_DIR/bin/livekit-server" <<'EOF'
+#!/bin/sh
+printf '%s\n' "key=${LIVEKIT_WEBHOOK_API_KEY-unset}" "args=$*" >"$STUB_LIVEKIT_RUN"
+EOF
+chmod +x "$TEST_DIR/bin/livekit-server"
+sed -e "s#/etc/carbonio/videoserver/livekit-keys.yaml#$LIVEKIT_KEYS#" \
+  -e "s#/opt/zextras/common/bin/livekit-server#$TEST_DIR/bin/livekit-server#" "$WRAPPER" >"$TEST_DIR/start-livekit-server"
+[[ "$(grep -cF "$TEST_DIR/" "$TEST_DIR/start-livekit-server")" -eq 2 ]] || fail "start wrapper paths not found"
+export STUB_LIVEKIT_RUN="$TEST_DIR/livekit-run"
+run_wrapper() {
+  rm -f "$STUB_LIVEKIT_RUN"
+  WRAPPER_OUT=$(env -u LIVEKIT_WEBHOOK_API_KEY sh "$TEST_DIR/start-livekit-server" --config /etc/carbonio/videoserver/livekit.yaml 2>&1)
+  [[ -z "$WRAPPER_OUT" ]] || fail "start wrapper printed something"
+  assert_line "$STUB_LIVEKIT_RUN" "args=--config /etc/carbonio/videoserver/livekit.yaml"
+  [[ "$(wc -l <"$STUB_LIVEKIT_RUN")" -eq 2 ]] || fail "start wrapper named more than one key"
+}
+run_wrapper
+assert_line "$STUB_LIVEKIT_RUN" "key=$API_KEY"
+cp -p "$LIVEKIT_KEYS" "$TEST_DIR/keys.bak"
+printf '%s\n' '# edited by hand' 'APIhand-edited_1: plainsecret' 'APIsecond: "other"' >"$LIVEKIT_KEYS"
+run_wrapper
+assert_line "$STUB_LIVEKIT_RUN" "key=APIhand-edited_1"
+rm "$LIVEKIT_KEYS"
+run_wrapper
+assert_line "$STUB_LIVEKIT_RUN" "key=unset"
+mv "$TEST_DIR/keys.bak" "$LIVEKIT_KEYS"
 
 # Second run: the stored pair is reused, Consul is not written again and the key file keeps its content.
 KEYS_BEFORE=$(cat "$LIVEKIT_KEYS")
@@ -278,7 +305,8 @@ for RACE in "$KV_API_KEY" "$KV_API_SECRET"; do
   [[ "$(kv "$RACE")" == "$WINNER" ]] || fail "the race winner was overwritten in $RACE"
   assert_contains "$LIVEKIT_KEYS" "$WINNER"
   assert_line "$LIVEKIT_KEYS" "$(kv "$KV_API_KEY"): \"$(kv "$KV_API_SECRET")\""
-  assert_line "$LIVEKIT_WEBHOOK_ENV" "LIVEKIT_WEBHOOK_API_KEY=$(kv "$KV_API_KEY")"
+  run_wrapper
+  assert_line "$STUB_LIVEKIT_RUN" "key=$(kv "$KV_API_KEY")"
 done
 API_KEY=$(kv "$KV_API_KEY")
 API_SECRET=$(kv "$KV_API_SECRET")
@@ -363,7 +391,6 @@ if STUB_CHOWN_FAIL_OWNER=root:root "$CONFIGS" >/dev/null 2>&1; then
   fail "configs succeeded although livekit.env could not be installed"
 fi
 [[ ! -e "$LIVEKIT_ENV" ]] || fail "failed render left a livekit.env"
-assert_line "$LIVEKIT_WEBHOOK_ENV" "LIVEKIT_WEBHOOK_API_KEY=$API_KEY"
 if compgen -G "$LIVEKIT_CONF_DIR/*.tmp.*" >/dev/null; then
   fail "temporary files left in $LIVEKIT_CONF_DIR"
 fi
@@ -373,12 +400,6 @@ OUT=$(STUB_CONSUL_DOWN=1 "$CONFIGS" 2>&1)
 [[ "$(cat "$LIVEKIT_KEYS")" == "$KEYS_BEFORE" ]] || fail "key file changed while Consul was down"
 assert_contains <(printf '%s' "$OUT") "keeping the existing $LIVEKIT_KEYS"
 assert_line "$LIVEKIT_ENV" 'NODE_IP=203.0.113.7'
-
-# Consul unreachable after an upgrade from a build without livekit-webhook.env: the key name comes from the key file.
-rm "$LIVEKIT_WEBHOOK_ENV"
-OUT=$(STUB_CONSUL_DOWN=1 "$CONFIGS" 2>&1) || true
-assert_line "$LIVEKIT_WEBHOOK_ENV" "LIVEKIT_WEBHOOK_API_KEY=$API_KEY"
-! grep -Fq -- "$API_KEY" <<<"$OUT" || fail "api key name printed"
 
 # Consul unreachable and no usable key file: fail and write nothing.
 : >"$LIVEKIT_KEYS"
@@ -409,12 +430,11 @@ chmod 644 "$LIVEKIT_KEYS"
 
 # Without livekit.yaml nothing is written.
 mv "$LIVEKIT_CFG" "$TEST_DIR/cfg.away"
-rm "$LIVEKIT_KEYS" "$LIVEKIT_WEBHOOK_ENV"
+rm "$LIVEKIT_KEYS"
 if "$CONFIGS" >/dev/null 2>&1; then
   fail "configs succeeded without livekit.yaml"
 fi
 [[ ! -e "$LIVEKIT_KEYS" ]] || fail "key file written without livekit.yaml"
-[[ ! -e "$LIVEKIT_WEBHOOK_ENV" ]] || fail "livekit-webhook.env written without livekit.yaml"
 mv "$TEST_DIR/cfg.away" "$LIVEKIT_CFG"
 
 if compgen -G "$LIVEKIT_CONF_DIR/*.tmp.*" >/dev/null; then

@@ -1,0 +1,11 @@
+#!/bin/sh
+
+# SPDX-FileCopyrightText: 2026 Zextras <https://www.zextras.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# webhook.api_key must name a key of the key file LiveKit loads: read it from that file at every start, and pass it
+# in the environment because any user can read the command line
+LIVEKIT_WEBHOOK_API_KEY=$(sed -En '/^[A-Za-z0-9_-]+:/{s/:.*//p;q}' /etc/carbonio/videoserver/livekit-keys.yaml 2>/dev/null)
+[ -z "$LIVEKIT_WEBHOOK_API_KEY" ] || export LIVEKIT_WEBHOOK_API_KEY
+exec /opt/zextras/common/bin/livekit-server "$@"

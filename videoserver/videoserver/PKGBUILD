@@ -48,6 +48,7 @@ source=(
   "livekit.yaml"
   "policies.json"
   "service-protocol.json"
+  "start-livekit-server"
 )
 sha256sums=(
   'be703c4c2c70b644039ffe4eec44e88fdb72eb6556c8dc5dc48120987873532d'
@@ -55,16 +56,17 @@ sha256sums=(
   'c474d6228fa89a5ddb79a5fae444efd4fee8d7a24fc5e31c5a9d60022a6556c5'
   '4b7db7cba0abdd1c8dcb6d5e1d4fc77baaf3d4b76f4c3763a71e77aae09222db'
   'abe95f6b55dbd33babf203dc32bab5e4d562ce68f55061870a4d06ca2e586cc3'
-  '9855a5b84982b497f15cbf9b9a05612f03e50dd74ce4aec53baa9ffeeecc95b2'
+  '1cbb79d887a498b9ef152713d902aeb4cfa846309b56ccb200eb5cc225befc0b'
   'e9356df33318d350c0eec141b4bb2dc728efa44f031afb9349c5aaa806574379'
   'd6b6a4d72555d1931365dcfdad26c01453831dc9b1b1e9a17f4b71cdfd15cd48'
   'abd69810ec61aae205ca875b39f920c04fad6ccc01050d4898cfc17c6f7d2fc4'
-  'dbe8661c51153c800713af6f4eaf6f0b545738ce1aab4bc00f4cfc611292d9c2'
+  'aa204810cb6f815be979f5b305369607efdb387ba643132c4e83a7e29a90e857'
   'bdb466f87742a061b7d76c3e81f1efb1a6ff33102d023bcc47fca3b3f225abd1'
   'ba28c86ae15ee88c3d14ac412e7154d7c768db4dac30f6c2c29b613661053d8f'
-  '2593097724aa302c4d93ce7ca366999ee55016093372dad6e5f44068ab6e0125'
+  'c0920b9e33a38eb565a6cc71047e7db0354cffae93d98f892086526af7bb70bf'
   'c1ed0a9a6f1c5780043447d3ddfde60a4a1c879f77865426e68d6f241866a5fa'
   '53883f4fdfc51da84691ec7ac74378dc8337fb8514ef1de66dc1a24e9b290ba1'
+  'b31ebec2923f8a887d508d4e2fba54b253e2c8824c29a2326ddc1cba751deb05'
 )
 
 _package_common() {
@@ -74,6 +76,8 @@ _package_common() {
     "${pkgdir}/usr/bin/carbonio-videoserver"
   install -Dm644 "${srcdir}/carbonio-videoserver.service" \
     "${pkgdir}/usr/lib/systemd/system/carbonio-videoserver.service"
+  install -Dm755 "${srcdir}/start-livekit-server" \
+    "${pkgdir}/usr/libexec/carbonio-videoserver/start-livekit-server"
   install -Dm644 "${srcdir}/carbonio-videoserver-template.hcl" \
     "${pkgdir}/etc/zextras/service-discover/templates/carbonio-videoserver-template.hcl"
   install -Dm644 "${srcdir}/621-carbonio-videoserver.sh" \
@@ -232,7 +236,6 @@ postrm__apt() {
 
     rm -f /etc/carbonio/videoserver/service-discover/token
     rm -f /etc/carbonio/videoserver/livekit-keys.yaml
-    rm -f /etc/carbonio/videoserver/livekit-webhook.env
     rm -f /etc/carbonio/videoserver/livekit.env
     rm -f /etc/zextras/service-discover/carbonio-videoserver.env
     if [ -d /run/systemd/system ]; then
@@ -244,7 +247,6 @@ postrm__apt() {
 postrm__yum() {
   rm -f /etc/carbonio/videoserver/service-discover/token
   rm -f /etc/carbonio/videoserver/livekit-keys.yaml
-  rm -f /etc/carbonio/videoserver/livekit-webhook.env
   rm -f /etc/zextras/service-discover/carbonio-videoserver.hcl
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :

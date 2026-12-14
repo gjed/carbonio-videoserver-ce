@@ -9,8 +9,7 @@ PartOf=carbonio.target
 [Service]
 Type=simple
 EnvironmentFile=/etc/carbonio/videoserver/livekit.env
-EnvironmentFile=/etc/carbonio/videoserver/livekit-webhook.env
-ExecStart=/opt/zextras/common/bin/livekit-server --config /etc/carbonio/videoserver/livekit.yaml
+ExecStart=/usr/libexec/carbonio-videoserver/start-livekit-server --config /etc/carbonio/videoserver/livekit.yaml
 # LiveKit waits for every participant to leave on the first signal and closes the rooms on the second
 ExecStop=/bin/sh -c 'kill -TERM "$$MAINPID" 2>/dev/null || exit 0; sleep 1; kill -TERM "$$MAINPID" 2>/dev/null || :'
 User=videoserver

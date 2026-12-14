@@ -33,8 +33,8 @@ token_revocation:
 turn:
   enabled: false
 
-# Through the Mesh sidecar to carbonio-ws-collaboration. The API key the webhooks are signed with is
-# LIVEKIT_WEBHOOK_API_KEY in /etc/carbonio/videoserver/livekit-webhook.env, written by carbonio-videoserver setup
+# Through the Mesh sidecar to carbonio-ws-collaboration. The service passes the name of the key in key_file as the
+# api_key the webhooks are signed with
 webhook:
   urls:
     - http://127.0.0.1:20001/videoserver/webhooks

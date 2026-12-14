@@ -27,11 +27,11 @@ The package installs LiveKit as `carbonio-videoserver.service`, running as user 
 
 - registers the `carbonio-videoserver` service in Carbonio Mesh and allows `carbonio-ws-collaboration` and
   `carbonio-proxy` to reach it; its sidecar opens `127.0.0.1:20001` towards `carbonio-ws-collaboration`, where
-  LiveKit posts its webhooks (`webhook.urls` in `livekit.yaml`);
+  LiveKit posts its webhooks (`webhook.urls` in `livekit.yaml`). Until the setup has run after an upgrade from a build
+  without webhooks, LiveKit starts as usual and its webhooks fail;
 - creates the LiveKit API key pair once for the whole cluster, in Consul under `carbonio-videoserver/livekit/`, and
-  writes it to `/etc/carbonio/videoserver/livekit-keys.yaml` (owner `root:videoserver`, mode `0640`), and the name of
-  that key to `/etc/carbonio/videoserver/livekit-webhook.env` (`LIVEKIT_WEBHOOK_API_KEY`, owner `root:root`, mode
-  `0600`), the key LiveKit signs its webhooks with. Both files are rewritten at every run;
+  writes it to `/etc/carbonio/videoserver/livekit-keys.yaml` (owner `root:videoserver`, mode `0640`). LiveKit signs its
+  webhooks with that key: the service reads its name from the file at every start;
 - creates `livekit.env` when it does not exist, with `NODE_IP` set to the first of: a `node_ip` still in
   `livekit.yaml`, the `nat_1_1_mapping` of a previous Janus configuration in `/etc/janus/janus.jcfg`, the public IPv4
   address returned by `ifconfig.me`, the first local address of the host. An existing `livekit.env` is never changed;
@@ -64,8 +64,8 @@ systemctl restart carbonio-videoserver.service
 ```
 
 A restart disconnects every participant of the meetings running on this node. The service does not start without
-`livekit.env` or `livekit-webhook.env`: run the setup again to recreate them. A `node_ip` in the `rtc` section of
-`livekit.yaml` takes precedence over `livekit.env`; leave it out.
+`livekit.env`: run the setup again to recreate it. A `node_ip` in the `rtc` section of `livekit.yaml` takes precedence
+over `livekit.env`; leave it out.
 
 Upgrading from an earlier proof-of-concept build, whose setup wrote `rtc.node_ip` into `livekit.yaml`: the package moves
 that value to `livekit.env` and restores the packaged `livekit.yaml` without a prompt. If you had also changed other

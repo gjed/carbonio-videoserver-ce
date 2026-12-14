@@ -68,4 +68,4 @@ repos:
         entry: bash .ci/test-videoserver-configs.sh
         language: system
         pass_filenames: false
-        files: ^(videoserver/videoserver/(carbonio-videoserver-configs|livekit\.yaml|PKGBUILD)|\.ci/test-videoserver-configs\.sh)$
+        files: ^(videoserver/videoserver/(carbonio-videoserver-configs|carbonio-videoserver\.service|carbonio-videoserver-template\.hcl|livekit\.yaml|PKGBUILD|start-livekit-server)|\.ci/test-videoserver-configs\.sh)$
