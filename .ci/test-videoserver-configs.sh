@@ -410,4 +410,54 @@ if compgen -G "$MIGRATE_DIR/*.dpkg-tmp" >/dev/null; then
   fail "temporary files left in $MIGRATE_DIR"
 fi
 
+# The postinst raises the UDP buffer limits to the packaged values and never lowers a value the administrator raised.
+SYSCTL_CONF="$REPO_ROOT/videoserver/videoserver/60-carbonio-videoserver.conf"
+sed -n '/^_raise_sysctl_limits() {$/,/^}$/p' "$PKGBUILD" >"$TEST_DIR/sysctl.sh"
+grep -q '^_raise_sysctl_limits() {$' "$TEST_DIR/sysctl.sh" || fail "_raise_sysctl_limits not found in $PKGBUILD"
+for FN in postinst__apt postinst__yum; do
+  sed -n "/^$FN() {\$/,/^}\$/p" "$PKGBUILD" | grep -Fxq '  _raise_sysctl_limits /usr/lib/sysctl.d/60-carbonio-videoserver.conf' ||
+    fail "$FN does not raise the sysctl limits"
+done
+! grep -Eq 'sysctl( -[a-z])* -p' "$PKGBUILD" || fail "a scriptlet still loads the whole sysctl file"
+export STUB_SYSCTL="$TEST_DIR/sysctl"
+cat >"$TEST_DIR/bin/sysctl" <<'STUB'
+#!/bin/sh
+case "$1 $2" in
+  "-n "*) [ -f "$STUB_SYSCTL/$2" ] && cat "$STUB_SYSCTL/$2" ;;
+  "-q -w") printf '%s\n' "$3" >>"$STUB_SYSCTL/writes" && printf '%s\n' "${3#*=}" >"$STUB_SYSCTL/${3%%=*}" ;;
+  *) printf 'unexpected: %s\n' "$*" >>"$STUB_SYSCTL/writes"; exit 2 ;;
+esac
+STUB
+chmod +x "$TEST_DIR/bin/sysctl"
+
+raise_sysctl() {
+  rm -rf "$STUB_SYSCTL"
+  mkdir "$STUB_SYSCTL"
+  touch "$STUB_SYSCTL/writes"
+  if [[ -n "$1" ]]; then printf '%s\n' "$1" >"$STUB_SYSCTL/net.core.rmem_max"; fi
+  if [[ -n "$2" ]]; then printf '%s\n' "$2" >"$STUB_SYSCTL/net.core.wmem_max"; fi
+  sh -c '. "$1"; _raise_sysctl_limits "$2"' sh "$TEST_DIR/sysctl.sh" "${3:-$SYSCTL_CONF}" 2>"$TEST_DIR/sysctl.err" ||
+    fail "_raise_sysctl_limits failed"
+  [[ ! -s "$TEST_DIR/sysctl.err" ]] || fail "_raise_sysctl_limits wrote to stderr: $(cat "$TEST_DIR/sysctl.err")"
+}
+
+assert_sysctl() {
+  [[ "$(cat "$STUB_SYSCTL/net.core.rmem_max" 2>/dev/null)" == "$1" ]] || fail "rmem_max is '$(cat "$STUB_SYSCTL/net.core.rmem_max" 2>/dev/null)', expected '$1'"
+  [[ "$(cat "$STUB_SYSCTL/net.core.wmem_max" 2>/dev/null)" == "$2" ]] || fail "wmem_max is '$(cat "$STUB_SYSCTL/net.core.wmem_max" 2>/dev/null)', expected '$2'"
+  [[ "$(cat "$STUB_SYSCTL/writes")" == "$3" ]] || fail "sysctl writes were '$(cat "$STUB_SYSCTL/writes")', expected '$3'"
+}
+
+raise_sysctl 212992 212992
+assert_sysctl 16777216 16777216 $'net.core.rmem_max=16777216\nnet.core.wmem_max=16777216'
+raise_sysctl 33554432 67108864
+assert_sysctl 33554432 67108864 ''
+raise_sysctl 16777216 1048576
+assert_sysctl 16777216 16777216 'net.core.wmem_max=16777216'
+raise_sysctl not-a-number 212992
+assert_sysctl not-a-number 16777216 'net.core.wmem_max=16777216'
+raise_sysctl '' ''
+assert_sysctl '' '' ''
+raise_sysctl 212992 212992 "$TEST_DIR/missing.conf"
+assert_sysctl 212992 212992 ''
+
 echo "carbonio-videoserver-configs: all tests passed"
