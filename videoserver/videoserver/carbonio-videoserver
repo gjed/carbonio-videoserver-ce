@@ -63,16 +63,6 @@ consul config write /etc/carbonio/videoserver/service-discover/intentions.json
 service-discover service-token ensure --service carbonio-videoserver --policy "${POLICY_NAME}" \
   --token-file /etc/carbonio/videoserver/service-discover/token --owner videoserver
 
-# To pass the token to consul we need to inject it to a env. variable
-# since it doesn't accept a file as an argument
-mkdir -p /etc/systemd/system/carbonio-videoserver.service.d/
-cat >/etc/systemd/system/carbonio-videoserver.service.d/override.conf <<EOF
-[Service]
-Environment="CONSUL_HTTP_TOKEN=$(cat /etc/carbonio/videoserver/service-discover/token)"
-EOF
-chmod 0600 /etc/systemd/system/carbonio-videoserver.service.d/override.conf
-systemctl daemon-reload
-
 consul reload
 
 carbonio-videoserver-configs
