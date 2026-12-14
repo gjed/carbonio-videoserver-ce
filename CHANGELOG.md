@@ -1,3 +1,11 @@
+## [1.4.16](https://github.com/zextras/carbonio-videoserver-ce/compare/v1.4.15...v1.4.16) (2026-12-14)
+
+## [1.4.15](https://github.com/zextras/carbonio-videoserver-ce/compare/v1.4.14...v1.4.15) (2026-12-11)
+
+### Bug Fixes
+
+* [CO-5000] keep large meetings smooth on the videoserver ([#157](https://github.com/zextras/carbonio-videoserver-ce/issues/157)) ([df2ed13](https://github.com/zextras/carbonio-videoserver-ce/commit/df2ed131862a0a99c088f96d1350c08319f4bcbd))
+
 ## [1.4.14](https://github.com/zextras/carbonio-videoserver-ce/compare/v1.4.13...v1.4.14) (2026-12-10)
 
 ## [1.4.13](https://github.com/zextras/carbonio-videoserver-ce/compare/v1.4.12...v1.4.13) (2026-12-10)
