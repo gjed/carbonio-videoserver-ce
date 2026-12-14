@@ -23,6 +23,14 @@ services {
     sidecar_service {
       proxy {
         local_service_address = "127.0.0.1"
+        upstreams = [
+          # livekit.yaml posts the LiveKit webhooks to this address
+          {
+            destination_name   = "carbonio-ws-collaboration"
+            local_bind_address = "127.0.0.1"
+            local_bind_port    = 20001
+          }
+        ]
       }
     }
   }

@@ -26,9 +26,12 @@ The package installs LiveKit as `carbonio-videoserver.service`, running as user 
 `pending-setups` runs `carbonio-videoserver setup` (pending setup 621), which:
 
 - registers the `carbonio-videoserver` service in Carbonio Mesh and allows `carbonio-ws-collaboration` and
-  `carbonio-proxy` to reach it;
+  `carbonio-proxy` to reach it; its sidecar opens `127.0.0.1:20001` towards `carbonio-ws-collaboration`, where
+  LiveKit posts its webhooks (`webhook.urls` in `livekit.yaml`);
 - creates the LiveKit API key pair once for the whole cluster, in Consul under `carbonio-videoserver/livekit/`, and
-  writes it to `/etc/carbonio/videoserver/livekit-keys.yaml` (owner `root:videoserver`, mode `0640`);
+  writes it to `/etc/carbonio/videoserver/livekit-keys.yaml` (owner `root:videoserver`, mode `0640`), and the name of
+  that key to `/etc/carbonio/videoserver/livekit-webhook.env` (`LIVEKIT_WEBHOOK_API_KEY`, owner `root:root`, mode
+  `0600`), the key LiveKit signs its webhooks with. Both files are rewritten at every run;
 - creates `livekit.env` when it does not exist, with `NODE_IP` set to the first of: a `node_ip` still in
   `livekit.yaml`, the `nat_1_1_mapping` of a previous Janus configuration in `/etc/janus/janus.jcfg`, the public IPv4
   address returned by `ifconfig.me`, the first local address of the host. An existing `livekit.env` is never changed;
@@ -61,8 +64,8 @@ systemctl restart carbonio-videoserver.service
 ```
 
 A restart disconnects every participant of the meetings running on this node. The service does not start without
-`livekit.env`: run the setup again to recreate it. A `node_ip` in the `rtc` section of `livekit.yaml` takes precedence
-over `livekit.env`; leave it out.
+`livekit.env` or `livekit-webhook.env`: run the setup again to recreate them. A `node_ip` in the `rtc` section of
+`livekit.yaml` takes precedence over `livekit.env`; leave it out.
 
 Upgrading from an earlier proof-of-concept build, whose setup wrote `rtc.node_ip` into `livekit.yaml`: the package moves
 that value to `livekit.env` and restores the packaged `livekit.yaml` without a prompt. If you had also changed other
@@ -75,6 +78,7 @@ settings in `livekit.yaml`, dpkg handles it as an edited configuration file as u
 |-------------|----------|------------------------------------------|--------------------------------------------------|
 | 20000-40000 | UDP      | clients (Internet), TURN server          | audio and video, same rule as Janus              |
 | 7880        | TCP      | nobody: listens on `127.0.0.1` only      | API and signalling, reached through the Mesh     |
+| 20001       | TCP      | nobody: the sidecar, on `127.0.0.1` only | webhooks to `carbonio-ws-collaboration`          |
 
 Browsers reach the signalling through the Carbonio proxy on 443/TCP (WebSocket), under `/services/videoserver/`.
 There is no ICE/TCP port, no embedded TURN server and no Prometheus listener; clients behind a firewall that blocks
@@ -84,7 +88,9 @@ UDP need the Carbonio TURN server.
 
 - LiveKit stops on any key it does not know. If you edited `livekit.yaml` and an upgrade ships a new one, merge your
   changes into it (dpkg keeps the packaged file as `livekit.yaml.dpkg-dist` if you keep yours).
-- Do not change `port`, `bind_addresses` or `key_file`: the Mesh sidecar, its health check and the setup rely on them.
+- Do not change `port`, `bind_addresses`, `key_file` or `webhook.urls`: the Mesh sidecar, its health check and the
+  setup rely on them. Carbonio WSC learns who is connected from the webhooks, and it accepts only those signed with
+  the cluster key pair.
 - Keep `token_revocation.enabled: true`: Carbonio relies on it to remove a participant from a meeting.
 - Clients receive no STUN or TURN server unless you set `rtc.stun_servers` or `rtc.turn_servers`. Upstream LiveKit
   hands out public Google and Twilio STUN servers in that case; this package removes that fallback
