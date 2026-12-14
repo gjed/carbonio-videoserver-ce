@@ -4,7 +4,8 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Writes the LiveKit key file from Consul and the node IP to livekit.env when that file is missing
+# Writes the LiveKit key file from Consul and the node IP to livekit.env when that file is missing,
+# and removes the Consul token drop-in that older setups wrote
 
 set -e
 
@@ -14,6 +15,8 @@ LIVEKIT_CFG="${LIVEKIT_CONF_DIR}/livekit.yaml"
 LIVEKIT_KEYS="${LIVEKIT_CONF_DIR}/livekit-keys.yaml"
 LIVEKIT_ENV="${LIVEKIT_CONF_DIR}/livekit.env"
 JANUS_CFG="${JANUS_CFG:-/etc/janus/janus.jcfg}"
+TOKEN_DROPIN="${TOKEN_DROPIN:-/etc/systemd/system/carbonio-videoserver.service.d/override.conf}"
+SYSTEMD_RUNTIME_DIR="${SYSTEMD_RUNTIME_DIR:-/run/systemd/system}"
 KV_API_KEY="carbonio-videoserver/livekit/api-key"
 KV_API_SECRET="carbonio-videoserver/livekit/api-secret"
 
@@ -82,6 +85,31 @@ env_file() {
   printf '%s\n' "# Address the clients send audio and video to (UDP 20000-40000). After a change: systemctl restart carbonio-videoserver.service" "NODE_IP=$1"
 }
 
+written_by_old_setup() {
+  awk '
+    NR == 1 && $0 == "[Service]" { next }
+    NR == 2 && /^Environment="CONSUL_HTTP_TOKEN=[^"]*"$/ { next }
+    { other = 1; exit }
+    END { exit other || NR != 2 }
+  ' "$1"
+}
+
+remove_token_dropin() {
+  [[ -f "$TOKEN_DROPIN" && ! -L "$TOKEN_DROPIN" ]] || return 0
+  if ! written_by_old_setup "$TOKEN_DROPIN"; then
+    if grep -q CONSUL_HTTP_TOKEN "$TOKEN_DROPIN"; then
+      echo "${TOKEN_DROPIN} was edited after an older setup wrote it and is kept: remove its CONSUL_HTTP_TOKEN line, the videoserver no longer uses it"
+    fi
+    return 0
+  fi
+  rm -f "$TOKEN_DROPIN"
+  rmdir "$(dirname "$TOKEN_DROPIN")" 2>/dev/null || true
+  echo "Removed ${TOKEN_DROPIN}: older setups put the Consul token there, the videoserver no longer uses it"
+  if [[ -d "$SYSTEMD_RUNTIME_DIR" ]]; then
+    systemctl daemon-reload || echo "systemctl daemon-reload failed: run it before restarting carbonio-videoserver.service"
+  fi
+}
+
 janus_node_ip() {
   local line value
   line=$(grep -m1 '^[[:space:]]*nat_1_1_mapping[[:space:]]*=' "$JANUS_CFG" 2>/dev/null) || return 1
@@ -96,6 +124,8 @@ if [[ ! -r "$LIVEKIT_CFG" ]]; then
   echo "LiveKit configuration not found: ${LIVEKIT_CFG}"
   exit 1
 fi
+
+remove_token_dropin
 
 NEW_API_KEY="API$(openssl rand -hex 6)"
 NEW_API_SECRET=$(openssl rand -hex 32)

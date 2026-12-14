@@ -16,6 +16,8 @@ mkdir "$TEST_DIR/bin" "$TEST_DIR/etc" "$TEST_DIR/kv"
 
 export LIVEKIT_CONF_DIR="$TEST_DIR/etc"
 export JANUS_CFG="$TEST_DIR/janus.jcfg"
+export TOKEN_DROPIN="$TEST_DIR/systemd/carbonio-videoserver.service.d/override.conf"
+export SYSTEMD_RUNTIME_DIR="$TEST_DIR/run-systemd"
 LIVEKIT_CFG="$LIVEKIT_CONF_DIR/livekit.yaml"
 LIVEKIT_KEYS="$LIVEKIT_CONF_DIR/livekit-keys.yaml"
 LIVEKIT_ENV="$LIVEKIT_CONF_DIR/livekit.env"
@@ -74,14 +76,19 @@ cat >"$TEST_DIR/bin/dpkg-query" <<'EOF'
 [ "$1" = -s ] && [ "$2" = "$STUB_CONFS_PKG" ] && [ -n "$STUB_CONFFILE_MD5" ] || exit 1
 printf 'Package: %s\nStatus: install ok installed\nConffiles:\n %s %s\n' "$2" "$STUB_CONFFILE" "$STUB_CONFFILE_MD5"
 EOF
+cat >"$TEST_DIR/bin/systemctl" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$STUB_SYSTEMCTL"
+EOF
 chmod +x "$TEST_DIR/bin/"*
 
 export PATH="$TEST_DIR/bin:$PATH"
 export STUB_KV="$TEST_DIR/kv"
 export STUB_CONSUL_PUTS="$TEST_DIR/consul-puts"
 export STUB_CHOWNS="$TEST_DIR/chowns"
+export STUB_SYSTEMCTL="$TEST_DIR/systemctl-calls"
 export STUB_PUBLIC_IP='203.0.113.7'
-touch "$STUB_CONSUL_PUTS"
+touch "$STUB_CONSUL_PUTS" "$STUB_SYSTEMCTL"
 
 fail() {
   echo "FAIL: $1" >&2
@@ -179,6 +186,68 @@ PUTS=$(wc -l <"$STUB_CONSUL_PUTS")
 [[ "$(wc -l <"$STUB_CONSUL_PUTS")" -eq "$PUTS" ]] || fail "second run wrote to Consul"
 [[ "$(cat "$LIVEKIT_KEYS")" == "$KEYS_BEFORE" ]] || fail "second run changed the key file"
 [[ "$(kv "$KV_API_SECRET")" == "$API_SECRET" ]] || fail "second run changed the stored secret"
+
+# The drop-in older setups wrote with the Consul token is removed only when it is exactly theirs; the token is never printed.
+[[ ! -s "$STUB_SYSTEMCTL" ]] || fail "systemctl called without a drop-in"
+TOKEN="test-$RANDOM-$RANDOM-$RANDOM"
+printf '%s\n' "$TOKEN" >"$TEST_DIR/token"
+DROPIN_DIR=$(dirname "$TOKEN_DROPIN")
+old_dropin() {
+  mkdir -p "$DROPIN_DIR"
+  cat >"$TOKEN_DROPIN" <<DROPIN
+[Service]
+Environment="CONSUL_HTTP_TOKEN=$(cat "$TEST_DIR/token")"
+DROPIN
+  chmod 0600 "$TOKEN_DROPIN"
+}
+configs_with_dropin() {
+  : >"$STUB_SYSTEMCTL"
+  OUT=$("$CONFIGS" 2>&1) || fail "configs failed with a drop-in in place"
+  ! grep -Fq -- "$TOKEN" <<<"$OUT" || fail "the Consul token was printed"
+}
+mkdir "$SYSTEMD_RUNTIME_DIR"
+old_dropin
+configs_with_dropin
+[[ ! -e "$TOKEN_DROPIN" ]] || fail "drop-in written by an older setup not removed"
+[[ ! -e "$DROPIN_DIR" ]] || fail "empty drop-in directory left"
+[[ "$(cat "$STUB_SYSTEMCTL")" == daemon-reload ]] || fail "systemd not reloaded after removing the drop-in"
+assert_contains <(printf '%s' "$OUT") "Removed $TOKEN_DROPIN"
+rmdir "$SYSTEMD_RUNTIME_DIR"
+old_dropin
+configs_with_dropin
+[[ ! -e "$TOKEN_DROPIN" ]] || fail "drop-in not removed when systemd is not running"
+[[ ! -s "$STUB_SYSTEMCTL" ]] || fail "daemon-reload called although systemd is not running"
+mkdir "$SYSTEMD_RUNTIME_DIR"
+N=0
+for VARIANT in \
+  $'# local change\n[Service]\nEnvironment="CONSUL_HTTP_TOKEN=@T@"\n' \
+  $'[Service]\nEnvironment="CONSUL_HTTP_TOKEN=@T@"\nLimitNOFILE=65536\n' \
+  $'[Service]\nEnvironment="CONSUL_HTTP_TOKEN=@T@" "HTTP_PROXY=http://proxy:3128"\n' \
+  $'[Service]\n\nEnvironment="CONSUL_HTTP_TOKEN=@T@"\n' \
+  $'[Service]\nEnvironment="CONSUL_HTTP_TOKEN=@T@"\n\n' \
+  $'[Service]\nLimitNOFILE=65536\n'; do
+  N=$((N + 1))
+  mkdir -p "$DROPIN_DIR"
+  printf '%s' "${VARIANT//@T@/$TOKEN}" >"$TOKEN_DROPIN"
+  cp "$TOKEN_DROPIN" "$TEST_DIR/dropin.before"
+  configs_with_dropin
+  cmp -s "$TOKEN_DROPIN" "$TEST_DIR/dropin.before" || fail "edited drop-in $N was changed or removed"
+  [[ ! -s "$STUB_SYSTEMCTL" ]] || fail "daemon-reload called for kept drop-in $N"
+  if [[ "$VARIANT" == *CONSUL_HTTP_TOKEN* ]]; then
+    assert_contains <(printf '%s' "$OUT") "$TOKEN_DROPIN was edited after an older setup wrote it and is kept"
+  elif grep -Fq -- "$TOKEN_DROPIN" <<<"$OUT"; then
+    fail "drop-in $N without the token was reported"
+  fi
+done
+rm -f "$TOKEN_DROPIN"
+old_dropin
+mv "$TOKEN_DROPIN" "$TEST_DIR/managed.conf"
+ln -s "$TEST_DIR/managed.conf" "$TOKEN_DROPIN"
+configs_with_dropin
+[[ -L "$TOKEN_DROPIN" && -f "$TEST_DIR/managed.conf" ]] || fail "a symlinked drop-in was removed"
+[[ ! -s "$STUB_SYSTEMCTL" ]] || fail "daemon-reload called for a symlinked drop-in"
+rm -f "$TOKEN_DROPIN" "$TEST_DIR/managed.conf" "$TEST_DIR/token"
+rmdir "$DROPIN_DIR" "$SYSTEMD_RUNTIME_DIR"
 
 # Another node wins the race for each key: both nodes end up with the stored values.
 for RACE in "$KV_API_KEY" "$KV_API_SECRET"; do
