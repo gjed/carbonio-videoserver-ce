@@ -1,3 +1,5 @@
+## [1.4.16](https://github.com/zextras/carbonio-videoserver-ce/compare/v1.4.15...v1.4.16) (2026-12-14)
+
 ## [1.4.15](https://github.com/zextras/carbonio-videoserver-ce/compare/v1.4.14...v1.4.15) (2026-12-11)
 
 ### Bug Fixes
