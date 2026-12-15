@@ -92,6 +92,10 @@ UDP need the Carbonio TURN server.
   setup rely on them. Carbonio WSC learns who is connected from the webhooks, and it accepts only those signed with
   the cluster key pair.
 - Keep `token_revocation.enabled: true`: Carbonio relies on it to remove a participant from a meeting.
+- `audio` decides who is shown as talking: a level louder than -65 dBov during at least 25% (40 ms) of a 160 ms
+  window, close to the Janus audio bridge of Carbonio (mean of 10 packets above -65 dBov). Lower `active_level` or
+  raise `min_percentile` to ignore background noise. Never set `update_interval` to 0: LiveKit then stops detecting
+  speakers and spins a CPU core for every room.
 - Clients receive no STUN or TURN server unless you set `rtc.stun_servers` or `rtc.turn_servers`. Upstream LiveKit
   hands out public Google and Twilio STUN servers in that case; this package removes that fallback
   (`livekit-no-default-stun-servers.patch`), so browsers never contact a third-party STUN server, as with Janus.

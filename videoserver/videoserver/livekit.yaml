@@ -27,6 +27,14 @@ room:
     - mime: video/VP8
     - mime: video/H264
 
+# Who is talking, as on Carbonio with the Janus audio bridge (-65 dBov over 10 packets): the LiveKit defaults
+# (-35 dBov, 400 ms) miss quiet speakers and react later. update_interval must not be 0
+audio:
+  active_level: 65
+  min_percentile: 25
+  update_interval: 160
+  smooth_intervals: 2
+
 token_revocation:
   enabled: true
 

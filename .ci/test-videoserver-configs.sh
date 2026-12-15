@@ -151,6 +151,10 @@ assert_in_section "$SHIPPED_CFG" rtc '  port_range_end: 40000'
 assert_in_section "$SHIPPED_CFG" rtc '  tcp_port: 0'
 assert_in_section "$SHIPPED_CFG" room '  auto_create: false'
 assert_in_section "$SHIPPED_CFG" turn '  enabled: false'
+assert_in_section "$SHIPPED_CFG" audio '  active_level: 65'
+assert_in_section "$SHIPPED_CFG" audio '  min_percentile: 25'
+assert_in_section "$SHIPPED_CFG" audio '  update_interval: 160'
+assert_in_section "$SHIPPED_CFG" audio '  smooth_intervals: 2'
 CODECS=$(awk '/^[^[:space:]#]/ { room = ($0 == "room:") } room && /^[[:space:]]+- mime:/ { print $3 }' "$SHIPPED_CFG" | paste -sd ' ' -)
 [[ "$CODECS" == "audio/opus video/VP8 video/H264" ]] || fail "room.enabled_codecs is '$CODECS', not Opus, VP8 and H264"
 if grep -Eq '^(prometheus|prometheus_port|development|debug_handler|redis):|stun_servers|turn_servers|udp_port' "$SHIPPED_CFG"; then
