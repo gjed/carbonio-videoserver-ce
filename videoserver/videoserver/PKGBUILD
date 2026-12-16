@@ -3,7 +3,7 @@ _go_ver="1.27.5"
 pkgbase="carbonio-videoserver"
 pkgname=("${pkgbase}-ce" "${pkgbase}-confs-ce")
 pkgver="1.4.16+poc.livekit"
-pkgrel="6"
+pkgrel="7"
 pkgdesc="LiveKit WebRTC SFU for Carbonio meetings (proof of concept)"
 arch=('x86_64')
 maintainer="Zextras <packages@zextras.com>"
@@ -46,6 +46,7 @@ source=(
   "intentions.json"
   "livekit-no-default-stun-servers.patch"
   "livekit-forward-loudest-audio.patch"
+  "livekit-memory-trim.patch"
   "livekit.yaml"
   "policies.json"
   "service-protocol.json"
@@ -65,6 +66,7 @@ sha256sums=(
   'bdb466f87742a061b7d76c3e81f1efb1a6ff33102d023bcc47fca3b3f225abd1'
   'ba28c86ae15ee88c3d14ac412e7154d7c768db4dac30f6c2c29b613661053d8f'
   '21fdc631e0a3059f517797dc350eecbfc8ed0967af6633ffda970f95d174c4f7'
+  '714c4cc5f93efb1aac5eeb99f1202286df8a5ee32d056ca336de1dbcf82c2617'
   '40b5d288c61306db5f0bec97f1b36883c11443379999819efd643dd4f968179e'
   'c1ed0a9a6f1c5780043447d3ddfde60a4a1c879f77865426e68d6f241866a5fa'
   '53883f4fdfc51da84691ec7ac74378dc8337fb8514ef1de66dc1a24e9b290ba1'
@@ -164,6 +166,7 @@ prepare() {
   cd "${srcdir}/livekit-${_livekit_ver}"
   patch -p1 <"${srcdir}/livekit-no-default-stun-servers.patch"
   patch -p1 <"${srcdir}/livekit-forward-loudest-audio.patch"
+  patch -p1 <"${srcdir}/livekit-memory-trim.patch"
 }
 
 build() {

@@ -1,0 +1,245 @@
+diff --git a/pkg/sfu/downtrack.go b/pkg/sfu/downtrack.go
+index a5674d61..bffcd00d 100644
+--- a/pkg/sfu/downtrack.go
++++ b/pkg/sfu/downtrack.go
+@@ -337,7 +337,7 @@ type DownTrack struct {
+ 	rtpStats                   *rtpstats.RTPStatsSender
+ 	deltaStatsSenderSnapshotId uint32
+ 
+-	rtpStatsRTX                   *rtpstats.RTPStatsSender
++	rtpStatsRTX                   atomic.Pointer[rtpstats.RTPStatsSender]
+ 	deltaStatsRTXSenderSnapshotId uint32
+ 
+ 	totalRepeatedNACKs atomic.Uint32
+@@ -414,22 +414,15 @@ func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
+ 		"subscriberID", d.SubscriberID(),
+ 	)
+ 
+-	var mdCacheSize, mdCacheSizeRTX int
++	mdCacheSize := 1024
+ 	if d.kind == webrtc.RTPCodecTypeVideo {
+-		mdCacheSize, mdCacheSizeRTX = 8192, 8192
+-	} else {
+-		mdCacheSize, mdCacheSizeRTX = 8192, 1024
++		mdCacheSize = 2048
+ 	}
+ 	d.rtpStats = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, mdCacheSize)
+ 	// clock rate will be set on bind or codec change with matching codec's clock rate
+-	d.rtpStats.SetLogger(d.params.Logger.WithValues("stream", "primary"))
++	d.rtpStats.SetLogger(d.params.Logger)
+ 	d.deltaStatsSenderSnapshotId = d.rtpStats.NewSenderSnapshotId()
+ 
+-	d.rtpStatsRTX = rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{IsRTX: true}, mdCacheSizeRTX)
+-	// clock rate will be set on bind or codec change with matching codec's clock rate
+-	d.rtpStatsRTX.SetLogger(d.params.Logger.WithValues("stream", "rtx"))
+-	d.deltaStatsRTXSenderSnapshotId = d.rtpStatsRTX.NewSenderSnapshotId()
+-
+ 	d.forwarder = NewForwarder(
+ 		d.kind,
+ 		d.params.Logger,
+@@ -441,7 +434,7 @@ func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
+ 
+ 	d.connectionStats = connectionquality.NewConnectionStats(connectionquality.ConnectionStatsParams{
+ 		SenderProvider: d,
+-		Logger:         d.params.Logger.WithValues("direction", "down"),
++		Logger:         d.params.Logger,
+ 	})
+ 	d.connectionStats.OnStatsUpdate(func(_cs *connectionquality.ConnectionStats, stat *livekit.AnalyticsStat) {
+ 		d.params.Listener.OnStatsUpdate(stat)
+@@ -595,6 +588,7 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
+ 			d.rtcpReader = rr
+ 		}
+ 		if d.ssrcRTX != 0 {
++			d.ensureRTPStatsRTX()
+ 			if rr, ok := d.params.BufferFactory.GetOrNew(packetio.RTCPBufferPacket, d.ssrcRTX).(*buffer.RTCPReader); ok && rr != nil {
+ 				rr.OnPacket(func(pkt []byte) {
+ 					d.handleRTCPRTX(pkt)
+@@ -607,7 +601,9 @@ func (d *DownTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters,
+ 
+ 		d.codec.Store(codec.RTPCodecCapability)
+ 		d.rtpStats.SetClockRate(codec.RTPCodecCapability.ClockRate)
+-		d.rtpStatsRTX.SetClockRate(codec.RTPCodecCapability.ClockRate)
++		if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++			rtpStatsRTX.SetClockRate(codec.RTPCodecCapability.ClockRate)
++		}
+ 
+ 		if d.onBinding != nil {
+ 			d.onBinding(nil)
+@@ -713,7 +709,9 @@ func (d *DownTrack) handleUpstreamCodecChange(mimeType string) {
+ 
+ 	d.codec.Store(codec.RTPCodecCapability)
+ 	d.rtpStats.SetClockRate(codec.RTPCodecCapability.ClockRate)
+-	d.rtpStatsRTX.SetClockRate(codec.RTPCodecCapability.ClockRate)
++	if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++		rtpStatsRTX.SetClockRate(codec.RTPCodecCapability.ClockRate)
++	}
+ 
+ 	// FEC is what the publisher encodes, so check the upstream codec, not the negotiated one
+ 	isFECEnabled := utils.IsFECEnabled(matchedUpstreamCodec, d.upstreamCodecs)
+@@ -1587,14 +1585,17 @@ func (d *DownTrack) CloseWithFlush(flush bool, isEnding bool) {
+ 	d.connectionStats.Close()
+ 
+ 	d.rtpStats.Stop()
+-	d.rtpStatsRTX.Stop()
++	rtpStatsRTX := d.rtpStatsRTX.Load()
++	if rtpStatsRTX != nil {
++		rtpStatsRTX.Stop()
++	}
+ 	d.params.Logger.Debugw(
+ 		"rtp stats",
+ 		"direction", "downstream",
+ 		"mime", d.Mime().String(),
+ 		"ssrc", d.ssrc,
+ 		"stats", d.rtpStats,
+-		"statsRTX", d.rtpStatsRTX,
++		"statsRTX", rtpStatsRTX,
+ 	)
+ 
+ 	d.maxLayerNotifierChMu.Lock()
+@@ -1644,11 +1645,24 @@ func (d *DownTrack) MaxLayer() buffer.VideoLayer {
+ 	return d.forwarder.MaxLayer()
+ }
+ 
++// RTX stats exist only once an RTX SSRC is bound or seeded; every reader must tolerate nil
++func (d *DownTrack) ensureRTPStatsRTX() *rtpstats.RTPStatsSender {
++	if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++		return rtpStatsRTX
++	}
++
++	rtpStatsRTX := rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{IsRTX: true}, 1024)
++	rtpStatsRTX.SetLogger(d.params.Logger)
++	d.deltaStatsRTXSenderSnapshotId = rtpStatsRTX.NewSenderSnapshotId()
++	d.rtpStatsRTX.Store(rtpStatsRTX)
++	return rtpStatsRTX
++}
++
+ func (d *DownTrack) GetState() DownTrackState {
+ 	dts := DownTrackState{
+ 		RTPStats:                      d.rtpStats,
+ 		DeltaStatsSenderSnapshotId:    d.deltaStatsSenderSnapshotId,
+-		RTPStatsRTX:                   d.rtpStatsRTX,
++		RTPStatsRTX:                   d.rtpStatsRTX.Load(),
+ 		DeltaStatsRTXSenderSnapshotId: d.deltaStatsRTXSenderSnapshotId,
+ 		ForwarderState:                d.forwarder.GetState(),
+ 		FECState:                      d.getFECState(),
+@@ -1676,10 +1690,11 @@ func (d *DownTrack) SeedState(state DownTrackState) {
+ 		}
+ 	}
+ 	if state.RTPStatsRTX != nil {
+-		d.rtpStatsRTX.Seed(state.RTPStatsRTX)
++		rtpStatsRTX := d.ensureRTPStatsRTX()
++		rtpStatsRTX.Seed(state.RTPStatsRTX)
+ 		d.deltaStatsRTXSenderSnapshotId = state.DeltaStatsRTXSenderSnapshotId
+ 
+-		d.rtxSequenceNumber.Store(d.rtpStatsRTX.ExtHighestSequenceNumber())
++		d.rtxSequenceNumber.Store(rtpStatsRTX.ExtHighestSequenceNumber())
+ 	}
+ 	d.forwarder.SeedState(state.ForwarderState)
+ 	d.seedFECState(state.FECState)
+@@ -2280,7 +2295,9 @@ func (d *DownTrack) handleRTCPRTX(bytes []byte) {
+ 					continue
+ 				}
+ 
+-				d.rtpStatsRTX.UpdateFromReceiverReport(r)
++				if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++					rtpStatsRTX.UpdateFromReceiverReport(r)
++				}
+ 			}
+ 
+ 		case *rtcp.ReceiverEstimatedMaximumBitrate:
+@@ -2422,16 +2439,18 @@ func (d *DownTrack) retransmitPacket(epm *extPacketMeta, sourcePkt []byte, isPro
+ 		payloadSize, paddingSize, isOutOfOrder = len(payload), 0, true
+ 	}
+ 	if hdr.SSRC == d.ssrcRTX {
+-		d.rtpStatsRTX.Update(
+-			mono.UnixNano(),
+-			rtxExtSequenceNumber,
+-			0,
+-			hdr.Marker,
+-			headerSize,
+-			payloadSize,
+-			paddingSize,
+-			isOutOfOrder,
+-		)
++		if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++			rtpStatsRTX.Update(
++				mono.UnixNano(),
++				rtxExtSequenceNumber,
++				0,
++				hdr.Marker,
++				headerSize,
++				payloadSize,
++				paddingSize,
++				isOutOfOrder,
++			)
++		}
+ 	} else {
+ 		d.rtpStats.Update(
+ 			mono.UnixNano(),
+@@ -2620,16 +2639,18 @@ func (d *DownTrack) WriteProbePackets(bytesToSend int, usePadding bool) int {
+ 			d.addDummyExtensions(hdr)
+ 
+ 			hdrSize := hdr.MarshalSize()
+-			d.rtpStatsRTX.Update(
+-				mono.UnixNano(),
+-				rtxExtSequenceNumber,
+-				0,
+-				hdr.Marker,
+-				hdrSize,
+-				0,
+-				RTPPaddingMaxPayloadSize,
+-				false,
+-			)
++			if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++				rtpStatsRTX.Update(
++					mono.UnixNano(),
++					rtxExtSequenceNumber,
++					0,
++					hdr.Marker,
++					hdrSize,
++					0,
++					RTPPaddingMaxPayloadSize,
++					false,
++				)
++			}
+ 			pacerPacket := pacer.PacketFactory.Get().(*pacer.Packet)
+ 			*pacerPacket = pacer.Packet{
+ 				Header:             hdr,
+@@ -2743,7 +2764,11 @@ func (d *DownTrack) OnStatsUpdate(fn func(d *DownTrack, stat *livekit.AnalyticsS
+ }
+ 
+ func (d *DownTrack) GetTrackStats() *livekit.RTPStats {
+-	return rtpstats.ReconcileRTPStatsWithRTX(d.rtpStats.ToProto(), d.rtpStatsRTX.ToProto())
++	var rtxStats *livekit.RTPStats
++	if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++		rtxStats = rtpStatsRTX.ToProto()
++	}
++	return rtpstats.ReconcileRTPStatsWithRTX(d.rtpStats.ToProto(), rtxStats)
+ }
+ 
+ func (d *DownTrack) deltaStats(ds *rtpstats.RTPDeltaInfo, dsrv *rtpstats.RTPDeltaInfo) map[uint32]*buffer.StreamStatsWithLayers {
+@@ -2765,7 +2790,10 @@ func (d *DownTrack) deltaStats(ds *rtpstats.RTPDeltaInfo, dsrv *rtpstats.RTPDelt
+ 
+ func (d *DownTrack) GetDeltaStatsSender() map[uint32]*buffer.StreamStatsWithLayers {
+ 	ds, dsrv := d.rtpStats.DeltaInfoSender(d.deltaStatsSenderSnapshotId)
+-	dsRTX, dsrvRTX := d.rtpStatsRTX.DeltaInfoSender(d.deltaStatsRTXSenderSnapshotId)
++	var dsRTX, dsrvRTX *rtpstats.RTPDeltaInfo
++	if rtpStatsRTX := d.rtpStatsRTX.Load(); rtpStatsRTX != nil {
++		dsRTX, dsrvRTX = rtpStatsRTX.DeltaInfoSender(d.deltaStatsRTXSenderSnapshotId)
++	}
+ 	return d.deltaStats(
+ 		rtpstats.ReconcileRTPDeltaInfoWithRTX(ds, dsRTX),
+ 		rtpstats.ReconcileRTPDeltaInfoWithRTX(dsrv, dsrvRTX),
+diff --git a/pkg/sfu/rtpstats/rtpstats_sender.go b/pkg/sfu/rtpstats/rtpstats_sender.go
+index d28fe518..9eaf772c 100644
+--- a/pkg/sfu/rtpstats/rtpstats_sender.go
++++ b/pkg/sfu/rtpstats/rtpstats_sender.go
+@@ -41,7 +41,7 @@ const (
+ )
+ 
+ // max number of receiver reports kept per sender snapshot for logging
+-const cMaxProcessedReceptionReports = 64
++const cMaxProcessedReceptionReports = 1
+ 
+ // publisher sender reports that advance slower than the clock rate by this factor are not used
+ const cPublisherClockRateOffFactor = 2.0
