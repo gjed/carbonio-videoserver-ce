@@ -16,6 +16,8 @@ User=videoserver
 Group=videoserver
 Restart=on-failure
 LimitNOFILE=65536
+# Go GC target: at the default 100 about half of the RSS was GC headroom
+Environment=GOGC=25
 TasksMax=infinity
 Nice=-10
 TimeoutStopSec=10s

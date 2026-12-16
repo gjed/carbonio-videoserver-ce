@@ -3,7 +3,7 @@ _go_ver="1.27.5"
 pkgbase="carbonio-videoserver"
 pkgname=("${pkgbase}-ce" "${pkgbase}-confs-ce")
 pkgver="1.4.16+poc.livekit"
-pkgrel="5"
+pkgrel="6"
 pkgdesc="LiveKit WebRTC SFU for Carbonio meetings (proof of concept)"
 arch=('x86_64')
 maintainer="Zextras <packages@zextras.com>"
@@ -45,6 +45,7 @@ source=(
   "carbonio-videoserver.service"
   "intentions.json"
   "livekit-no-default-stun-servers.patch"
+  "livekit-forward-loudest-audio.patch"
   "livekit.yaml"
   "policies.json"
   "service-protocol.json"
@@ -60,10 +61,11 @@ sha256sums=(
   'e9356df33318d350c0eec141b4bb2dc728efa44f031afb9349c5aaa806574379'
   'd6b6a4d72555d1931365dcfdad26c01453831dc9b1b1e9a17f4b71cdfd15cd48'
   'abd69810ec61aae205ca875b39f920c04fad6ccc01050d4898cfc17c6f7d2fc4'
-  'aa204810cb6f815be979f5b305369607efdb387ba643132c4e83a7e29a90e857'
+  'afc0540ec10e7741f1354f32e0a683f94f959ec2fe196d72f1bdf21d6a99f72e'
   'bdb466f87742a061b7d76c3e81f1efb1a6ff33102d023bcc47fca3b3f225abd1'
   'ba28c86ae15ee88c3d14ac412e7154d7c768db4dac30f6c2c29b613661053d8f'
-  '88acbfd966e5393e88fa530fc736a2d3869d7f1ee5b53c9ff05eca3848165216'
+  '21fdc631e0a3059f517797dc350eecbfc8ed0967af6633ffda970f95d174c4f7'
+  '40b5d288c61306db5f0bec97f1b36883c11443379999819efd643dd4f968179e'
   'c1ed0a9a6f1c5780043447d3ddfde60a4a1c879f77865426e68d6f241866a5fa'
   '53883f4fdfc51da84691ec7ac74378dc8337fb8514ef1de66dc1a24e9b290ba1'
   'b31ebec2923f8a887d508d4e2fba54b253e2c8824c29a2326ddc1cba751deb05'
@@ -161,6 +163,7 @@ _postinst_message() {
 prepare() {
   cd "${srcdir}/livekit-${_livekit_ver}"
   patch -p1 <"${srcdir}/livekit-no-default-stun-servers.patch"
+  patch -p1 <"${srcdir}/livekit-forward-loudest-audio.patch"
 }
 
 build() {

@@ -1,0 +1,551 @@
+diff --git a/pkg/rtc/forwardloudest.go b/pkg/rtc/forwardloudest.go
+new file mode 100644
+index 00000000..979a46ab
+--- /dev/null
++++ b/pkg/rtc/forwardloudest.go
+@@ -0,0 +1,112 @@
++// SPDX-FileCopyrightText: 2026 Zextras <https://www.zextras.com>
++//
++// SPDX-License-Identifier: Apache-2.0
++
++package rtc
++
++import (
++	"sync"
++	"time"
++
++	"github.com/livekit/protocol/livekit"
++
++	"github.com/livekit/livekit-server/pkg/rtc/types"
++)
++
++// forwardGate holds the loudest-microphones gate of a track. The effective publisher-mute state of a
++// subscribed track is the real mute OR the gate, except for recorders, which are never gated.
++type forwardGate struct {
++	mu    sync.Mutex
++	gated bool
++}
++
++type forwardGater interface {
++	SetForwardGated(gated bool)
++}
++
++func (t *MediaTrackSubscriptions) SetForwardGated(gated bool) {
++	t.gate.mu.Lock()
++	defer t.gate.mu.Unlock()
++
++	t.gate.gated = gated
++	t.applyPubMuteLocked(t.params.MediaTrack.IsMuted())
++}
++
++func (t *MediaTrackSubscriptions) applyPubMuteLocked(muted bool) {
++	for _, st := range t.getAllSubscribedTracks() {
++		st.SetPublisherMuted(muted || (t.gate.gated && !st.Subscriber().IsRecorder()))
++	}
++}
++
++func (t *MediaTrackSubscriptions) setPublisherMuted(st types.SubscribedTrack) {
++	t.gate.mu.Lock()
++	defer t.gate.mu.Unlock()
++
++	st.SetPublisherMuted(t.params.MediaTrack.IsMuted() || (t.gate.gated && !st.Subscriber().IsRecorder()))
++}
++
++func (t *MediaTrack) SetForwardGated(gated bool) {
++	t.MediaTrackSubscriptions.SetForwardGated(gated)
++}
++
++// forwardLoudest limits, per room, how many open microphones are forwarded to subscribers.
++type forwardLoudest struct {
++	n     int
++	state loudestState
++	gated map[livekit.TrackID]struct{}
++	log   func(msg string, keysAndValues ...any)
++}
++
++func newForwardLoudest(n int, log func(msg string, keysAndValues ...any)) *forwardLoudest {
++	if n <= 0 {
++		return nil
++	}
++	return &forwardLoudest{n: n, gated: make(map[livekit.TrackID]struct{}), log: log}
++}
++
++func (f *forwardLoudest) update(r *Room, now time.Time) {
++	if f == nil {
++		return
++	}
++
++	var cands []loudestCandidate
++	gaters := make(map[livekit.TrackID]forwardGater)
++	existing := make(map[livekit.TrackID]struct{})
++	for _, p := range r.GetParticipants() {
++		for _, track := range p.GetPublishedTracks() {
++			existing[track.ID()] = struct{}{}
++			if track.Source() != livekit.TrackSource_MICROPHONE || track.Kind() != livekit.TrackType_AUDIO || track.IsMuted() {
++				continue
++			}
++			g, ok := track.(forwardGater)
++			if !ok {
++				continue
++			}
++			level, active := track.GetAudioLevel()
++			cands = append(cands, loudestCandidate{ID: track.ID(), Level: level, Active: active})
++			gaters[track.ID()] = g
++		}
++	}
++	for id := range f.gated {
++		if _, ok := existing[id]; !ok {
++			delete(f.gated, id)
++		}
++	}
++
++	f.state = selectLoudest(loudestParams{N: f.n, Hangover: forwardLoudestHangover, Dwell: forwardLoudestDwell, BonusDB: forwardLoudestBonusDB}, now, cands, f.state)
++
++	for _, c := range cands {
++		_, fwd := f.state.forwarded[c.ID]
++		_, wasGated := f.gated[c.ID]
++		if fwd == !wasGated {
++			continue
++		}
++		if fwd {
++			delete(f.gated, c.ID)
++		} else {
++			f.gated[c.ID] = struct{}{}
++		}
++		gaters[c.ID].SetForwardGated(!fwd)
++		f.log("forward loudest gate changed", "trackID", c.ID, "gated", !fwd, "level", c.Level, "candidates", len(cands))
++	}
++}
+diff --git a/pkg/rtc/forwardloudest_select.go b/pkg/rtc/forwardloudest_select.go
+new file mode 100644
+index 00000000..af4dd03d
+--- /dev/null
++++ b/pkg/rtc/forwardloudest_select.go
+@@ -0,0 +1,132 @@
++// SPDX-FileCopyrightText: 2026 Zextras <https://www.zextras.com>
++//
++// SPDX-License-Identifier: Apache-2.0
++
++package rtc
++
++import (
++	"math"
++	"sort"
++	"time"
++
++	"github.com/livekit/protocol/livekit"
++)
++
++const (
++	forwardLoudestHangover = 1500 * time.Millisecond
++	forwardLoudestDwell    = time.Second
++	forwardLoudestBonusDB  = 6.0
++	forwardLoudestFloorDB  = -120.0
++)
++
++type loudestCandidate struct {
++	ID     livekit.TrackID
++	Level  float64 // smoothed linear amplitude as reported by the audio level tracker
++	Active bool
++}
++
++type loudestParams struct {
++	N        int
++	Hangover time.Duration
++	Dwell    time.Duration
++	BonusDB  float64
++}
++
++type loudestState struct {
++	lastActive map[livekit.TrackID]time.Time
++	heldLevel  map[livekit.TrackID]float64
++	since      map[livekit.TrackID]time.Time
++	forwarded  map[livekit.TrackID]struct{}
++}
++
++func levelDB(l float64) float64 {
++	if l <= 0 {
++		return forwardLoudestFloorDB
++	}
++	return math.Max(forwardLoudestFloorDB, 20*math.Log10(l))
++}
++
++// selectLoudest picks at most p.N candidates to forward, ranking by level in dB. A forwarded track that was
++// active within the hangover counts with its held level plus the bonus, so a challenger preempts it only when
++// louder by more than the bonus; inactive candidates never preempt it. A newly forwarded track is safe for the dwell.
++func selectLoudest(p loudestParams, now time.Time, cands []loudestCandidate, prev loudestState) loudestState {
++	next := loudestState{
++		lastActive: make(map[livekit.TrackID]time.Time, len(cands)),
++		heldLevel:  make(map[livekit.TrackID]float64, len(cands)),
++		since:      make(map[livekit.TrackID]time.Time, p.N),
++		forwarded:  make(map[livekit.TrackID]struct{}, p.N),
++	}
++	for _, c := range cands {
++		last, held := prev.lastActive[c.ID], prev.heldLevel[c.ID]
++		if c.Active {
++			last, held = now, c.Level
++		}
++		next.lastActive[c.ID] = last
++		next.heldLevel[c.ID] = held
++	}
++	admit := func(id livekit.TrackID) {
++		next.forwarded[id] = struct{}{}
++		if s, ok := prev.since[id]; ok {
++			next.since[id] = s
++		} else {
++			next.since[id] = now
++		}
++	}
++
++	if len(cands) <= p.N {
++		for _, c := range cands {
++			admit(c.ID)
++		}
++		return next
++	}
++
++	type ranked struct {
++		c         loudestCandidate
++		protected bool
++		tier      int
++		score     float64
++		member    bool
++	}
++	rs := make([]ranked, 0, len(cands))
++	for _, c := range cands {
++		_, member := prev.forwarded[c.ID]
++		r := ranked{c: c, member: member}
++		inHangover := now.Sub(next.lastActive[c.ID]) <= p.Hangover
++		switch {
++		case member && now.Sub(prev.since[c.ID]) < p.Dwell:
++			r.protected = true
++			r.score = levelDB(math.Max(c.Level, next.heldLevel[c.ID]))
++		case member && inHangover:
++			r.score = levelDB(math.Max(c.Level, next.heldLevel[c.ID])) + p.BonusDB
++		case c.Active:
++			r.score = levelDB(c.Level)
++		default:
++			r.tier = 1
++			r.score = levelDB(c.Level)
++		}
++		rs = append(rs, r)
++	}
++	sort.SliceStable(rs, func(i, j int) bool {
++		a, b := rs[i], rs[j]
++		if a.protected != b.protected {
++			return a.protected
++		}
++		if a.tier != b.tier {
++			return a.tier < b.tier
++		}
++		if a.score != b.score {
++			return a.score > b.score
++		}
++		if a.member != b.member {
++			return a.member
++		}
++		if la, lb := next.lastActive[a.c.ID], next.lastActive[b.c.ID]; !la.Equal(lb) {
++			return la.After(lb)
++		}
++		return a.c.ID < b.c.ID
++	})
++	for i := 0; i < p.N; i++ {
++		admit(rs[i].c.ID)
++	}
++	return next
++}
+diff --git a/pkg/rtc/forwardloudest_test.go b/pkg/rtc/forwardloudest_test.go
+new file mode 100644
+index 00000000..d5106d00
+--- /dev/null
++++ b/pkg/rtc/forwardloudest_test.go
+@@ -0,0 +1,221 @@
++// SPDX-FileCopyrightText: 2026 Zextras <https://www.zextras.com>
++//
++// SPDX-License-Identifier: Apache-2.0
++
++package rtc
++
++import (
++	"fmt"
++	"math"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/livekit/protocol/livekit"
++
++	"github.com/livekit/livekit-server/pkg/rtc/types"
++	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
++)
++
++func tid(i int) livekit.TrackID { return livekit.TrackID(fmt.Sprintf("TR_%02d", i)) }
++
++func lin(db float64) float64 { return math.Pow(10, db/20) }
++
++func cand(i int, db float64) loudestCandidate {
++	return loudestCandidate{ID: tid(i), Level: lin(db), Active: true}
++}
++
++func quiet(i int) loudestCandidate { return loudestCandidate{ID: tid(i)} }
++
++func params(n int) loudestParams {
++	return loudestParams{N: n, Hangover: forwardLoudestHangover, Dwell: forwardLoudestDwell, BonusDB: forwardLoudestBonusDB}
++}
++
++const tick = 160 * time.Millisecond
++
++func TestSelectLoudestUnderLimitForwardsAll(t *testing.T) {
++	st := selectLoudest(params(3), time.Now(), []loudestCandidate{quiet(1), cand(2, -20), cand(3, -40)}, loudestState{})
++	require.Len(t, st.forwarded, 3)
++}
++
++func TestSelectLoudestPicksLoudestAndCapsN(t *testing.T) {
++	var cands []loudestCandidate
++	for i := 0; i < 6; i++ {
++		cands = append(cands, cand(i, -60+float64(i)*10))
++	}
++	st := selectLoudest(params(2), time.Now(), cands, loudestState{})
++	require.Len(t, st.forwarded, 2)
++	require.Contains(t, st.forwarded, tid(5))
++	require.Contains(t, st.forwarded, tid(4))
++}
++
++func TestSelectLoudestNoiseMembersLoseToLouderTalker(t *testing.T) {
++	now := time.Now()
++	var noise []loudestCandidate
++	for i := 0; i < 8; i++ {
++		noise = append(noise, cand(i, -57))
++	}
++	var st loudestState
++	for k := 0; k < 20; k++ {
++		now = now.Add(tick)
++		st = selectLoudest(params(8), now, noise, st)
++	}
++	require.Len(t, st.forwarded, 8)
++
++	// two talkers start: they get in on the first tick, once past the dwell of the noise members
++	all := append(append([]loudestCandidate{}, noise...), cand(8, -28), cand(9, -28))
++	now = now.Add(tick)
++	st = selectLoudest(params(8), now, all, st)
++	require.Len(t, st.forwarded, 8)
++	require.Contains(t, st.forwarded, tid(8))
++	require.Contains(t, st.forwarded, tid(9))
++}
++
++func TestSelectLoudestNoFlappingWithinBonus(t *testing.T) {
++	now := time.Now()
++	st := selectLoudest(params(1), now, []loudestCandidate{cand(1, -30), cand(2, -40)}, loudestState{})
++	require.Contains(t, st.forwarded, tid(1))
++	now = now.Add(2 * time.Second)
++	for k := 0; k < 100; k++ {
++		now = now.Add(tick)
++		// the challenger alternates around the member, always within 6 dB of it
++		db := -30 + 5*math.Sin(float64(k))
++		st = selectLoudest(params(1), now, []loudestCandidate{cand(1, -30), cand(2, db)}, st)
++		require.Contains(t, st.forwarded, tid(1), "tick %d", k)
++	}
++	// more than 6 dB louder preempts
++	now = now.Add(tick)
++	st = selectLoudest(params(1), now, []loudestCandidate{cand(1, -30), cand(2, -23)}, st)
++	require.Contains(t, st.forwarded, tid(2))
++}
++
++func TestSelectLoudestDwellRespected(t *testing.T) {
++	now := time.Now()
++	st := selectLoudest(params(1), now, []loudestCandidate{cand(1, -50)}, loudestState{})
++	now = now.Add(tick)
++	st = selectLoudest(params(1), now, []loudestCandidate{cand(1, -50), cand(2, -10)}, st)
++	require.Contains(t, st.forwarded, tid(1), "member in its first second cannot be preempted")
++	now = now.Add(forwardLoudestDwell)
++	st = selectLoudest(params(1), now, []loudestCandidate{cand(1, -50), cand(2, -10)}, st)
++	require.Contains(t, st.forwarded, tid(2))
++}
++
++func TestSelectLoudestInactiveNeverPreemptsMember(t *testing.T) {
++	now := time.Now()
++	st := selectLoudest(params(1), now, []loudestCandidate{cand(1, -50)}, loudestState{})
++	now = now.Add(2 * time.Second)
++	st = selectLoudest(params(1), now, []loudestCandidate{cand(1, -50), quiet(2)}, st)
++	require.Contains(t, st.forwarded, tid(1))
++	// the member pauses: it keeps its held level for the hangover against an active but quieter challenger
++	now = now.Add(tick)
++	st = selectLoudest(params(1), now, []loudestCandidate{quiet(1), cand(2, -53)}, st)
++	require.Contains(t, st.forwarded, tid(1))
++	// past the hangover the active challenger takes the place
++	now = now.Add(2 * time.Second)
++	st = selectLoudest(params(1), now, []loudestCandidate{quiet(1), cand(2, -53)}, st)
++	require.Contains(t, st.forwarded, tid(2))
++}
++
++func TestSelectLoudestSilenceCausesNoChurn(t *testing.T) {
++	now := time.Now()
++	st := selectLoudest(params(2), now, []loudestCandidate{cand(1, -20), cand(2, -30), quiet(3), quiet(4)}, loudestState{})
++	first := st.forwarded
++	for i := 0; i < 50; i++ {
++		now = now.Add(tick)
++		st = selectLoudest(params(2), now, []loudestCandidate{quiet(1), quiet(2), quiet(3), quiet(4)}, st)
++		require.Equal(t, first, st.forwarded)
++	}
++}
++
++func TestSelectLoudestMemberWinsTie(t *testing.T) {
++	now := time.Now()
++	st := selectLoudest(params(1), now, []loudestCandidate{cand(1, -30), cand(2, -50)}, loudestState{})
++	now = now.Add(2 * time.Second)
++	st = selectLoudest(params(1), now, []loudestCandidate{cand(2, -30), cand(1, -30)}, st)
++	require.Len(t, st.forwarded, 1)
++	require.Contains(t, st.forwarded, tid(1))
++}
++
++func TestSelectLoudestFreePlacesAndRemovedTracks(t *testing.T) {
++	now := time.Now()
++	st := selectLoudest(params(2), now, []loudestCandidate{cand(1, -20), cand(2, -30), cand(3, -40)}, loudestState{})
++	require.NotContains(t, st.forwarded, tid(3))
++	st = selectLoudest(params(2), now.Add(tick), []loudestCandidate{cand(2, -30), cand(3, -40)}, st)
++	require.Len(t, st.forwarded, 2)
++	require.Contains(t, st.forwarded, tid(3))
++	require.NotContains(t, st.lastActive, tid(1))
++	require.NotContains(t, st.since, tid(1))
++}
++
++func TestSelectLoudestNeverExceedsN(t *testing.T) {
++	now := time.Now()
++	var st loudestState
++	for round := 0; round < 300; round++ {
++		var cands []loudestCandidate
++		for i := 0; i < 12; i++ {
++			if (i+round)%3 == 0 {
++				cands = append(cands, quiet(i))
++			} else {
++				cands = append(cands, cand(i, -70+float64((i*7+round*3)%11)*4))
++			}
++		}
++		now = now.Add(tick)
++		st = selectLoudest(params(8), now, cands, st)
++		require.Len(t, st.forwarded, 8)
++	}
++}
++
++type recordingSubscribedTrack struct {
++	types.SubscribedTrack
++	sub   types.LocalParticipant
++	muted bool
++}
++
++func (r *recordingSubscribedTrack) SetPublisherMuted(m bool)           { r.muted = m }
++func (r *recordingSubscribedTrack) Subscriber() types.LocalParticipant { return r.sub }
++
++func TestForwardGateEffectiveMute(t *testing.T) {
++	mt := &typesfakes.FakeMediaTrack{}
++	subs := NewMediaTrackSubscriptions(MediaTrackSubscriptionsParams{MediaTrack: mt})
++
++	listener := &typesfakes.FakeLocalParticipant{}
++	recorder := &typesfakes.FakeLocalParticipant{}
++	recorder.IsRecorderReturns(true)
++	lst := &recordingSubscribedTrack{sub: listener}
++	rst := &recordingSubscribedTrack{sub: recorder}
++	subs.subscribedTracks[livekit.ParticipantID("PA_l")] = lst
++	subs.subscribedTracks[livekit.ParticipantID("PA_r")] = rst
++
++	subs.SetForwardGated(true)
++	require.True(t, lst.muted)
++	require.False(t, rst.muted)
++
++	// real mute and unmute while gated: the gate keeps the listener muted, the recorder follows the real mute
++	mt.IsMutedReturns(true)
++	subs.SetMuted(true)
++	require.True(t, lst.muted)
++	require.True(t, rst.muted)
++	mt.IsMutedReturns(false)
++	subs.SetMuted(false)
++	require.True(t, lst.muted)
++	require.False(t, rst.muted)
++
++	// a subscriber added while gated
++	late := &recordingSubscribedTrack{sub: listener}
++	subs.setPublisherMuted(late)
++	require.True(t, late.muted)
++	latert := &recordingSubscribedTrack{sub: recorder}
++	subs.setPublisherMuted(latert)
++	require.False(t, latert.muted)
++
++	subs.SetForwardGated(false)
++	require.False(t, lst.muted)
++
++	// mute while not gated, then gate on and off: still muted
++	mt.IsMutedReturns(true)
++	subs.SetMuted(true)
++	subs.SetForwardGated(true)
++	subs.SetForwardGated(false)
++	require.True(t, lst.muted)
++}
+diff --git a/pkg/rtc/mediatracksubscriptions.go b/pkg/rtc/mediatracksubscriptions.go
+index 417d47ae..c5837b8b 100644
+--- a/pkg/rtc/mediatracksubscriptions.go
++++ b/pkg/rtc/mediatracksubscriptions.go
+@@ -41,6 +41,7 @@ type MediaTrackSubscriptions struct {
+ 	subscribedTracksMu sync.RWMutex
+ 	subscribedTracks   map[livekit.ParticipantID]types.SubscribedTrack
+ 	addingSubscribers  map[livekit.ParticipantID]struct{}
++	gate               forwardGate
+ 
+ 	onDownTrackCreated           func(downTrack *sfu.DownTrack)
+ 	onSubscriberMaxQualityChange func(subscriberID livekit.ParticipantID, mime mime.MimeType, layer int32)
+@@ -78,9 +79,9 @@ func (t *MediaTrackSubscriptions) OnSubscriberAudioCodecChange(f func(subscriber
+ 
+ func (t *MediaTrackSubscriptions) SetMuted(muted bool) {
+ 	// update mute of all subscribed tracks
+-	for _, st := range t.getAllSubscribedTracks() {
+-		st.SetPublisherMuted(muted)
+-	}
++	t.gate.mu.Lock()
++	defer t.gate.mu.Unlock()
++	t.applyPubMuteLocked(muted)
+ }
+ 
+ func (t *MediaTrackSubscriptions) IsSubscriber(subID livekit.ParticipantID) bool {
+@@ -167,7 +168,7 @@ func (t *MediaTrackSubscriptions) AddSubscriber(sub types.LocalParticipant, wr *
+ 
+ 		go subTrack.Bound(nil)
+ 
+-		subTrack.SetPublisherMuted(t.params.MediaTrack.IsMuted())
++		t.setPublisherMuted(subTrack)
+ 	})
+ 
+ 	var transceiver *webrtc.RTPTransceiver
+diff --git a/pkg/rtc/room.go b/pkg/rtc/room.go
+index fbc69284..c7f7f863 100644
+--- a/pkg/rtc/room.go
++++ b/pkg/rtc/room.go
+@@ -1751,6 +1751,7 @@ func (r *Room) changeUpdateWorker() {
+ }
+ 
+ func (r *Room) audioUpdateWorker() {
++	forward := newForwardLoudest(r.audioConfig.ForwardLoudest, r.logger.Debugw)
+ 	lastActiveMap := make(map[livekit.ParticipantID]*livekit.SpeakerInfo)
+ 	for {
+ 		if r.IsClosed() {
+@@ -1785,6 +1786,8 @@ func (r *Room) audioUpdateWorker() {
+ 
+ 		lastActiveMap = nextActiveMap
+ 
++		forward.update(r, time.Now())
++
+ 		time.Sleep(time.Duration(r.audioConfig.UpdateInterval) * time.Millisecond)
+ 	}
+ }
+diff --git a/pkg/sfu/receiver_base.go b/pkg/sfu/receiver_base.go
+index eae22f2f..dbacf4d1 100644
+--- a/pkg/sfu/receiver_base.go
++++ b/pkg/sfu/receiver_base.go
+@@ -74,6 +74,8 @@ type AudioConfig struct {
+ 	ActiveREDEncoding bool `yaml:"active_red_encoding,omitempty"`
+ 	// enable proxying weakest subscriber loss to publisher in RTCP Receiver Report
+ 	EnableLossProxying bool `yaml:"enable_loss_proxying,omitempty"`
++	// forward only the N loudest open microphones to subscribers, 0 to forward all
++	ForwardLoudest int `yaml:"forward_loudest,omitempty"`
+ }
+ 
+ var (

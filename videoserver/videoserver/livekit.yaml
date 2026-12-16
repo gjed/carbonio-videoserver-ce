@@ -18,6 +18,9 @@ rtc:
   port_range_start: 20000
   port_range_end: 40000
   tcp_port: 0
+  # The NACK sequencer is never deeper than the publisher cache: 300 video and 70 audio packets
+  packet_buffer_size_video: 300
+  packet_buffer_size_audio: 70
 
 room:
   auto_create: false
@@ -34,6 +37,8 @@ audio:
   min_percentile: 25
   update_interval: 160
   smooth_intervals: 2
+  # Forward only the 8 loudest open microphones to subscribers: recorders still get every one
+  forward_loudest: 8
 
 token_revocation:
   enabled: true
