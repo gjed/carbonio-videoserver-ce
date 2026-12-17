@@ -1,0 +1,390 @@
+diff --git a/pkg/sfu/connectionquality/connectionstats.go b/pkg/sfu/connectionquality/connectionstats.go
+index 9006d76..3182e5f 100644
+--- a/pkg/sfu/connectionquality/connectionstats.go
++++ b/pkg/sfu/connectionquality/connectionstats.go
+@@ -72,7 +72,8 @@ type ConnectionStats struct {
+ 
+ 	scorer *qualityScorer
+ 
+-	done core.Fuse
++	done           core.Fuse
++	schedulerEntry *schedulerEntry
+ }
+ 
+ func NewConnectionStats(params ConnectionStatsParams) *ConnectionStats {
+@@ -96,7 +97,11 @@ func (cs *ConnectionStats) StartAt(codecMimeType mime.MimeType, isFECEnabled boo
+ 	cs.codecMimeType.Store(codecMimeType)
+ 	cs.scorer.StartAt(getPacketLossWeight(codecMimeType, isFECEnabled), at)
+ 
+-	go cs.updateStatsWorker()
++	interval := cs.params.UpdateInterval
++	if interval == 0 {
++		interval = UpdateInterval
++	}
++	defaultScheduler.add(cs, interval)
+ }
+ 
+ func (cs *ConnectionStats) Start(codecMimeType mime.MimeType, isFECEnabled bool) {
+@@ -105,6 +110,7 @@ func (cs *ConnectionStats) Start(codecMimeType mime.MimeType, isFECEnabled bool)
+ 
+ func (cs *ConnectionStats) Close() {
+ 	cs.done.Break()
++	defaultScheduler.expedite(cs)
+ }
+ 
+ func (cs *ConnectionStats) UpdateCodec(codecMimeType mime.MimeType, isFECEnabled bool) {
+@@ -365,31 +371,6 @@ func (cs *ConnectionStats) getStat() {
+ 	}
+ }
+ 
+-func (cs *ConnectionStats) updateStatsWorker() {
+-	interval := cs.params.UpdateInterval
+-	if interval == 0 {
+-		interval = UpdateInterval
+-	}
+-
+-	tk := time.NewTicker(interval)
+-	defer tk.Stop()
+-
+-	for {
+-		select {
+-		case <-cs.done.Watch():
+-			cs.getStat()
+-			return
+-
+-		case <-tk.C:
+-			if cs.done.IsBroken() {
+-				return
+-			}
+-
+-			cs.getStat()
+-		}
+-	}
+-}
+-
+ // -----------------------------------------------------------------------
+ 
+ // how much weight to give to packet loss rate when calculating score.
+diff --git a/pkg/sfu/connectionquality/scheduler.go b/pkg/sfu/connectionquality/scheduler.go
+new file mode 100644
+index 0000000..73774a0
+--- /dev/null
++++ b/pkg/sfu/connectionquality/scheduler.go
+@@ -0,0 +1,130 @@
++package connectionquality
++
++import (
++	"container/heap"
++	"sync"
++	"time"
++)
++
++// one goroutine serves the periodic update of every started ConnectionStats
++var defaultScheduler = &statsScheduler{wake: make(chan struct{}, 1)}
++
++type schedulerEntry struct {
++	cs       *ConnectionStats
++	interval time.Duration
++	next     time.Time
++	index    int
++}
++
++type schedulerHeap []*schedulerEntry
++
++func (h schedulerHeap) Len() int           { return len(h) }
++func (h schedulerHeap) Less(i, j int) bool { return h[i].next.Before(h[j].next) }
++func (h schedulerHeap) Swap(i, j int) {
++	h[i], h[j] = h[j], h[i]
++	h[i].index = i
++	h[j].index = j
++}
++func (h *schedulerHeap) Push(x any) {
++	e := x.(*schedulerEntry)
++	e.index = len(*h)
++	*h = append(*h, e)
++}
++func (h *schedulerHeap) Pop() any {
++	old := *h
++	n := len(old)
++	e := old[n-1]
++	old[n-1] = nil
++	e.index = -1
++	*h = old[:n-1]
++	return e
++}
++
++type statsScheduler struct {
++	mu      sync.Mutex
++	entries schedulerHeap
++	running bool
++	wake    chan struct{}
++}
++
++func (s *statsScheduler) add(cs *ConnectionStats, interval time.Duration) {
++	e := &schedulerEntry{cs: cs, interval: interval, next: time.Now().Add(interval)}
++	if cs.done.IsBroken() {
++		e.next = time.Time{}
++	}
++
++	s.mu.Lock()
++	cs.schedulerEntry = e
++	heap.Push(&s.entries, e)
++	if !s.running {
++		s.running = true
++		go s.run()
++	} else if e.index == 0 {
++		s.signal()
++	}
++	s.mu.Unlock()
++}
++
++// runs the final update of a closed ConnectionStats as soon as possible
++func (s *statsScheduler) expedite(cs *ConnectionStats) {
++	s.mu.Lock()
++	if e := cs.schedulerEntry; e != nil && e.index >= 0 {
++		e.next = time.Time{}
++		heap.Fix(&s.entries, e.index)
++		s.signal()
++	}
++	s.mu.Unlock()
++}
++
++func (s *statsScheduler) signal() {
++	select {
++	case s.wake <- struct{}{}:
++	default:
++	}
++}
++
++func (s *statsScheduler) run() {
++	timer := time.NewTimer(time.Hour)
++	defer timer.Stop()
++
++	for {
++		s.mu.Lock()
++		if len(s.entries) == 0 {
++			s.running = false
++			s.mu.Unlock()
++			return
++		}
++
++		e := s.entries[0]
++		now := time.Now()
++		if wait := e.next.Sub(now); wait > 0 {
++			s.mu.Unlock()
++
++			if !timer.Stop() {
++				select {
++				case <-timer.C:
++				default:
++				}
++			}
++			timer.Reset(wait)
++			select {
++			case <-timer.C:
++			case <-s.wake:
++			}
++			continue
++		}
++
++		if e.cs.done.IsBroken() {
++			heap.Pop(&s.entries)
++		} else {
++			e.next = e.next.Add(e.interval)
++			if e.next.Before(now) {
++				e.next = now.Add(e.interval)
++			}
++			heap.Fix(&s.entries, 0)
++		}
++		s.mu.Unlock()
++
++		e.cs.getStat()
++	}
++}
+diff --git a/pkg/sfu/downtrack.go b/pkg/sfu/downtrack.go
+index bffcd00..3637f6c 100644
+--- a/pkg/sfu/downtrack.go
++++ b/pkg/sfu/downtrack.go
+@@ -368,11 +368,10 @@ type DownTrack struct {
+ 	keyFrameRequesterChClosed bool
+ 	keyFrameRequesterWakeups  atomic.Uint32
+ 
+-	retransmitChMu     sync.RWMutex
+-	retransmitCh       chan struct{}
+-	retransmitChClosed bool
+-	pendingNACKsMu     sync.Mutex
+-	pendingNACKs       []uint16
++	retransmitWorker *retransmitWorker
++	retransmitQueued bool // guarded by retransmitWorker.mu
++	pendingNACKsMu   sync.Mutex
++	pendingNACKs     []uint16
+ 
+ 	createdAt     int64
+ 	lastUnmutedAt atomic.Time
+@@ -401,7 +400,6 @@ func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
+ 		pacer:               params.Pacer,
+ 		maxLayerNotifierCh:  make(chan string, 1),
+ 		keyFrameRequesterCh: make(chan struct{}, 1),
+-		retransmitCh:        make(chan struct{}, 1),
+ 		createdAt:           time.Now().UnixNano(),
+ 		receiver:            params.Receiver,
+ 		rtxBudget:           newRTXBudget(params.RTXBudget.forKind(kind)),
+@@ -455,7 +453,7 @@ func NewDownTrack(params DownTrackParams) (*DownTrack, error) {
+ 		go d.keyFrameRequester()
+ 	}
+ 
+-	go d.retransmitWorker()
++	d.retransmitWorker = acquireRetransmitWorker(params.Pacer)
+ 
+ 	d.params.Receiver.AddOnReady(d.handleReceiverReady)
+ 	d.rtxSequenceNumber.Store(uint64(rand.Intn(1<<14)) + uint64(1<<15)) // a random number in third quartile of sequence number space
+@@ -1608,10 +1606,7 @@ func (d *DownTrack) CloseWithFlush(flush bool, isEnding bool) {
+ 	close(d.keyFrameRequesterCh)
+ 	d.keyFrameRequesterChMu.Unlock()
+ 
+-	d.retransmitChMu.Lock()
+-	d.retransmitChClosed = true
+-	close(d.retransmitCh)
+-	d.retransmitChMu.Unlock()
++	d.retransmitWorker.release()
+ 
+ 	d.params.Listener.OnDownTrackClose(!flush)
+ }
+@@ -2497,31 +2492,21 @@ func (d *DownTrack) postRetransmitPackets(nacks []uint16) {
+ 	}
+ 	d.pendingNACKsMu.Unlock()
+ 
+-	d.retransmitChMu.RLock()
+-	if !d.retransmitChClosed {
+-		select {
+-		case d.retransmitCh <- struct{}{}:
+-		default:
+-		}
+-	}
+-	d.retransmitChMu.RUnlock()
++	d.retransmitWorker.post(d)
+ }
+ 
+-func (d *DownTrack) retransmitWorker() {
+-	for {
+-		_, more := <-d.retransmitCh
+-		if !more {
+-			return
+-		}
++func (d *DownTrack) processPendingNACKs() {
++	if d.isClosed.Load() {
++		return
++	}
+ 
+-		d.pendingNACKsMu.Lock()
+-		nacks := d.pendingNACKs
+-		d.pendingNACKs = nil
+-		d.pendingNACKsMu.Unlock()
++	d.pendingNACKsMu.Lock()
++	nacks := d.pendingNACKs
++	d.pendingNACKs = nil
++	d.pendingNACKsMu.Unlock()
+ 
+-		if len(nacks) > 0 {
+-			d.retransmitPackets(nacks)
+-		}
++	if len(nacks) > 0 {
++		d.retransmitPackets(nacks)
+ 	}
+ }
+ 
+diff --git a/pkg/sfu/retransmitworker.go b/pkg/sfu/retransmitworker.go
+new file mode 100644
+index 0000000..ed19e7a
+--- /dev/null
++++ b/pkg/sfu/retransmitworker.go
+@@ -0,0 +1,89 @@
++package sfu
++
++import (
++	"sync"
++
++	"github.com/livekit/livekit-server/pkg/sfu/pacer"
++)
++
++var retransmitWorkers = struct {
++	sync.Mutex
++	byPacer map[pacer.Pacer]*retransmitWorker
++}{byPacer: map[pacer.Pacer]*retransmitWorker{}}
++
++// retransmitWorker serves the NACK retransmissions of every DownTrack that shares a pacer, i.e. of one subscriber.
++// A DownTrack is queued at most once and its batches never overlap, so per-DownTrack order is kept.
++type retransmitWorker struct {
++	pacer pacer.Pacer
++	refs  int // guarded by retransmitWorkers
++
++	mu      sync.Mutex
++	cond    *sync.Cond
++	queue   []*DownTrack
++	stopped bool
++}
++
++func acquireRetransmitWorker(p pacer.Pacer) *retransmitWorker {
++	retransmitWorkers.Lock()
++	defer retransmitWorkers.Unlock()
++
++	w := retransmitWorkers.byPacer[p]
++	if w == nil {
++		w = &retransmitWorker{pacer: p}
++		w.cond = sync.NewCond(&w.mu)
++		retransmitWorkers.byPacer[p] = w
++		go w.run()
++	}
++	w.refs++
++	return w
++}
++
++func (w *retransmitWorker) release() {
++	retransmitWorkers.Lock()
++	defer retransmitWorkers.Unlock()
++
++	w.refs--
++	if w.refs > 0 {
++		return
++	}
++	delete(retransmitWorkers.byPacer, w.pacer)
++
++	w.mu.Lock()
++	w.stopped = true
++	w.queue = nil
++	w.mu.Unlock()
++	w.cond.Signal()
++}
++
++func (w *retransmitWorker) post(d *DownTrack) {
++	w.mu.Lock()
++	if !d.retransmitQueued && !w.stopped {
++		d.retransmitQueued = true
++		w.queue = append(w.queue, d)
++		w.cond.Signal()
++	}
++	w.mu.Unlock()
++}
++
++func (w *retransmitWorker) run() {
++	for {
++		w.mu.Lock()
++		for len(w.queue) == 0 && !w.stopped {
++			w.cond.Wait()
++		}
++		if w.stopped {
++			w.mu.Unlock()
++			return
++		}
++		d := w.queue[0]
++		w.queue[0] = nil
++		w.queue = w.queue[1:]
++		if len(w.queue) == 0 {
++			w.queue = nil
++		}
++		d.retransmitQueued = false
++		w.mu.Unlock()
++
++		d.processPendingNACKs()
++	}
++}

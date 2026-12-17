@@ -1,0 +1,172 @@
+diff --git a/pkg/rtc/subscribedtrack.go b/pkg/rtc/subscribedtrack.go
+index 1341ff3..aafe3c9 100644
+--- a/pkg/rtc/subscribedtrack.go
++++ b/pkg/rtc/subscribedtrack.go
+@@ -38,6 +38,7 @@ import (
+ )
+ 
+ const (
++	cameraMaxSequencerSize       = 150
+ 	subscriptionDebounceInterval = 100 * time.Millisecond
+ )
+ 
+@@ -118,6 +119,9 @@ func NewSubscribedTrack(params SubscribedTrackParams) (*SubscribedTrack, error)
+ 	case livekit.TrackType_VIDEO:
+ 		rtcpFeedback = params.SubscriberConfig.RTCPFeedback.Video
+ 		maxTrack = params.ReceiverConfig.PacketBufferSizeVideo
++		if params.MediaTrack.Source() == livekit.TrackSource_CAMERA {
++			maxTrack = min(maxTrack, cameraMaxSequencerSize)
++		}
+ 	default:
+ 		s.logger.Warnw("unexpected track type", nil, "kind", params.MediaTrack.Kind())
+ 	}
+diff --git a/pkg/rtc/transport.go b/pkg/rtc/transport.go
+index c2e0bd9..172fcbf 100644
+--- a/pkg/rtc/transport.go
++++ b/pkg/rtc/transport.go
+@@ -94,6 +94,7 @@ const (
+ 	shortConnectionThreshold = 90 * time.Second
+ 
+ 	dataChannelBufferSize             = 65535
++	dataChannelInitialBufferSize      = 2048
+ 	lossyDataChannelMinBufferedAmount = 8 * 1024
+ )
+ 
+@@ -1063,9 +1064,11 @@ func (t *PCTransport) onDataChannel(dc *webrtc.DataChannel) {
+ 				}
+ 			}()
+ 			defer rawDC.Close()
+-			buffer := make([]byte, dataChannelBufferSize)
++			buffer := make([]byte, dataChannelInitialBufferSize)
+ 			for {
+-				n, _, err := rawDC.ReadDataChannel(buffer)
++				var n int
++				var err error
++				n, buffer, err = readDataChannelGrow(rawDC, buffer)
+ 				if err != nil {
+ 					if !errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "state=Closed") {
+ 						t.params.Logger.Debugw("error reading data channel", "error", err, "label", dc.Label())
+@@ -1449,9 +1452,11 @@ func (t *PCTransport) CreateDataChannel(label string, dci *webrtc.DataChannelIni
+ 
+ 		go func() {
+ 			defer rawDC.Close()
+-			buffer := make([]byte, dataChannelBufferSize)
++			buffer := make([]byte, dataChannelInitialBufferSize)
+ 			for {
+-				n, _, err := rawDC.ReadDataChannel(buffer)
++				var n int
++				var err error
++				n, buffer, err = readDataChannelGrow(rawDC, buffer)
+ 				if err != nil {
+ 					if !errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "state=Closed") {
+ 						t.params.Logger.Debugw("error reading data channel", "error", err, "label", dc.Label())
+@@ -1502,9 +1507,11 @@ func (t *PCTransport) CreateReadableDataChannel(label string, dci *webrtc.DataCh
+ 
+ 		go func() {
+ 			defer rawDC.Close()
+-			buffer := make([]byte, dataChannelBufferSize)
++			buffer := make([]byte, dataChannelInitialBufferSize)
+ 			for {
+-				n, _, err := rawDC.ReadDataChannel(buffer)
++				var n int
++				var err error
++				n, buffer, err = readDataChannelGrow(rawDC, buffer)
+ 				if err != nil {
+ 					if !errors.Is(err, io.EOF) && !strings.Contains(err.Error(), "state=Closed") {
+ 						t.params.Logger.Debugw("error reading data channel", "error", err, "label", dc.Label())
+@@ -3809,3 +3816,18 @@ func (d dataChannelLogObject) MarshalLogObject(e zapcore.ObjectEncoder) error {
+ 	e.AddBool("negotiated", d.dc.Negotiated())
+ 	return nil
+ }
++
++type dataChannelReader interface {
++	ReadDataChannel(p []byte) (int, bool, error)
++}
++
++// pion leaves the message queued on io.ErrShortBuffer, so retrying with a larger buffer returns the same message.
++func readDataChannelGrow(r dataChannelReader, buf []byte) (int, []byte, error) {
++	for {
++		n, _, err := r.ReadDataChannel(buf)
++		if !errors.Is(err, io.ErrShortBuffer) || len(buf) >= dataChannelBufferSize {
++			return n, buf, err
++		}
++		buf = make([]byte, min(len(buf)*2, dataChannelBufferSize))
++	}
++}
+diff --git a/pkg/sfu/buffer/buffer.go b/pkg/sfu/buffer/buffer.go
+index 7985ef9..67a418f 100644
+--- a/pkg/sfu/buffer/buffer.go
++++ b/pkg/sfu/buffer/buffer.go
+@@ -36,6 +36,8 @@ const (
+ 	InitPacketBufferSizeVideo = 300
+ 	InitPacketBufferSizeAudio = 70
+ 
++	audioBucketSlotSize = 320
++
+ 	// An unpaired FEC repair stream only needs a short bridge until its primary
+ 	// stream appears. The decoder itself retains at most this many FEC states.
+ 	maxPendingFECRepairPackets = 100
+diff --git a/pkg/sfu/buffer/buffer_base.go b/pkg/sfu/buffer/buffer_base.go
+index 47ff303..f6124f3 100644
+--- a/pkg/sfu/buffer/buffer_base.go
++++ b/pkg/sfu/buffer/buffer_base.go
+@@ -183,6 +183,7 @@ type BufferBase struct {
+ 
+ 	streamGeneration     uint64
+ 	bucket               *bucket.Bucket[uint64, uint16]
++	audioBucketFullSlots bool
+ 	lastBucketCapCheckAt int64
+ 
+ 	nacker              nack.NackQueueInterface
+@@ -394,7 +395,7 @@ func (b *BufferBase) BindLocked(rtpParameters webrtc.RTPParameters, codec webrtc
+ 		b.codecType = webrtc.RTPCodecTypeAudio
+ 		b.bucket = bucket.NewBucket[uint64, uint16](
+ 			InitPacketBufferSizeAudio,
+-			bucket.RTPMaxPktSize,
++			audioBucketSlotSize,
+ 			bucket.RTPSeqNumOffset,
+ 		)
+ 
+@@ -981,7 +982,12 @@ func (b *BufferBase) handleIncomingPacketLocked(
+ 
+ 	flowState.ExtSequenceNumber -= snAdjustment
+ 	rtpPacket.Header.SequenceNumber = uint16(flowState.ExtSequenceNumber)
+-	if _, err = b.bucket.AddPacketWithSequenceNumber(rawPkt, flowState.ExtSequenceNumber); err != nil {
++	_, err = b.bucket.AddPacketWithSequenceNumber(rawPkt, flowState.ExtSequenceNumber)
++	if errors.Is(err, bucket.ErrPacketTooLarge) && b.codecType == webrtc.RTPCodecTypeAudio && !b.audioBucketFullSlots {
++		b.useFullSizeAudioBucket()
++		_, err = b.bucket.AddPacketWithSequenceNumber(rawPkt, flowState.ExtSequenceNumber)
++	}
++	if err != nil {
+ 		if !flowState.IsDuplicate {
+ 			if errors.Is(err, bucket.ErrPacketTooOld) {
+ 				packetTooOldCount := b.packetTooOldCount.Inc()
+@@ -1536,6 +1542,28 @@ func (b *BufferBase) flushExtPacketsLocked() {
+ 	b.extPackets.Clear()
+ }
+ 
++// queued ext packets are patched from the bucket on read, so they must survive the swap
++func (b *BufferBase) useFullSizeAudioBucket() {
++	old := b.bucket
++	nb := bucket.NewBucket[uint64, uint16](InitPacketBufferSizeAudio, bucket.RTPMaxPktSize, bucket.RTPSeqNumOffset)
++	for nb.Capacity() < old.Capacity() {
++		nb.Grow()
++	}
++	if b.extPackets.Len() > 0 {
++		buf := make([]byte, bucket.RTPMaxPktSize)
++		head := old.HeadSequenceNumber()
++		for i := old.Capacity() - 1; i >= 0; i-- {
++			sn := head - uint64(i)
++			if n, err := old.GetPacket(buf, sn); err == nil {
++				_, _ = nb.AddPacketWithSequenceNumber(buf[:n], sn)
++			}
++		}
++	}
++	b.bucket = nb
++	b.audioBucketFullSlots = true
++	b.logger.Infow("audio packet larger than bucket slot, using full size slots", "capacity", nb.Capacity())
++}
++
+ func (b *BufferBase) maybeGrowBucket(now int64) {
+ 	if now-b.lastBucketCapCheckAt < bucketCapCheckInterval {
+ 		return

@@ -3,7 +3,7 @@ _go_ver="1.27.5"
 pkgbase="carbonio-videoserver"
 pkgname=("${pkgbase}-ce" "${pkgbase}-confs-ce")
 pkgver="1.4.16+poc.livekit"
-pkgrel="7"
+pkgrel="8"
 pkgdesc="LiveKit WebRTC SFU for Carbonio meetings (proof of concept)"
 arch=('x86_64')
 maintainer="Zextras <packages@zextras.com>"
@@ -47,6 +47,9 @@ source=(
   "livekit-no-default-stun-servers.patch"
   "livekit-forward-loudest-audio.patch"
   "livekit-memory-trim.patch"
+  "livekit-memory-trim-2.patch"
+  "livekit-fewer-goroutines.patch"
+  "livekit-protocol-lazy-logger.patch"
   "livekit.yaml"
   "policies.json"
   "service-protocol.json"
@@ -67,7 +70,10 @@ sha256sums=(
   'ba28c86ae15ee88c3d14ac412e7154d7c768db4dac30f6c2c29b613661053d8f'
   '21fdc631e0a3059f517797dc350eecbfc8ed0967af6633ffda970f95d174c4f7'
   '714c4cc5f93efb1aac5eeb99f1202286df8a5ee32d056ca336de1dbcf82c2617'
-  '40b5d288c61306db5f0bec97f1b36883c11443379999819efd643dd4f968179e'
+  'd61df555b26591837b00cf4b4599a111c014eb6652e143ac27d4c8f5e93bfefe'
+  '14eef8fea6f19f37019250b38d96864b8501052f7bceedec659c1959508dde04'
+  'a33a83848c926abfecd43b245f5722760a08bc256a89df1a94c0059bc8fb1865'
+  '44be4e0195bd75226cfafa567927ab69941711a6b6dbcab0ca176b7bbc1df93e'
   'c1ed0a9a6f1c5780043447d3ddfde60a4a1c879f77865426e68d6f241866a5fa'
   '53883f4fdfc51da84691ec7ac74378dc8337fb8514ef1de66dc1a24e9b290ba1'
   'b31ebec2923f8a887d508d4e2fba54b253e2c8824c29a2326ddc1cba751deb05'
@@ -167,6 +173,8 @@ prepare() {
   patch -p1 <"${srcdir}/livekit-no-default-stun-servers.patch"
   patch -p1 <"${srcdir}/livekit-forward-loudest-audio.patch"
   patch -p1 <"${srcdir}/livekit-memory-trim.patch"
+  patch -p1 <"${srcdir}/livekit-memory-trim-2.patch"
+  patch -p1 <"${srcdir}/livekit-fewer-goroutines.patch"
 }
 
 build() {
@@ -186,6 +194,13 @@ build() {
   esac
 
   cd "${srcdir}/livekit-${_livekit_ver}"
+  go mod download github.com/livekit/protocol
+  _protocol_dir=$(go list -m -f '{{.Dir}}' github.com/livekit/protocol)
+  rm -rf "${srcdir}/livekit-protocol"
+  cp -r "${_protocol_dir}" "${srcdir}/livekit-protocol"
+  chmod -R u+w "${srcdir}/livekit-protocol"
+  patch -d "${srcdir}/livekit-protocol" -p1 <"${srcdir}/livekit-protocol-lazy-logger.patch"
+  go mod edit -replace "github.com/livekit/protocol=${srcdir}/livekit-protocol"
   go build -trimpath -ldflags "-s -w" -o "${srcdir}/livekit-server" ./cmd/server
 }
 

@@ -18,9 +18,9 @@ rtc:
   port_range_start: 20000
   port_range_end: 40000
   tcp_port: 0
-  # The NACK sequencer is never deeper than the publisher cache: 300 video and 70 audio packets
+  # The NACK sequencer is never deeper than the publisher cache: 300 video and 50 audio packets (1 s of Opus)
   packet_buffer_size_video: 300
-  packet_buffer_size_audio: 70
+  packet_buffer_size_audio: 50
 
 room:
   auto_create: false
@@ -39,6 +39,9 @@ audio:
   smooth_intervals: 2
   # Forward only the 8 loudest open microphones to subscribers: recorders still get every one
   forward_loudest: 8
+
+# The web client does not use data tracks: no _data_track channel per participant
+enable_data_tracks: false
 
 token_revocation:
   enabled: true
