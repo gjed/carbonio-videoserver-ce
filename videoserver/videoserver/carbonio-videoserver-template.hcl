@@ -18,10 +18,26 @@ services {
     interval = "{{ $check_interval }}"
   }
 
+  meta = {
+    prom_port = "21515"
+  }
+  tags = [
+    "prometheus-exporter"
+  ]
+
   connect {
     sidecar_service {
       proxy {
         local_service_address = "127.0.0.1"
+        expose {
+          paths = [
+            {
+              path            = "/internal/metrics",
+              local_path_port = 7088
+              listener_port   = 21515
+            }
+          ]
+        }
         upstreams             = [
           {
             destination_name   = "carbonio-message-broker"
