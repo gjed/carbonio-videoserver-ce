@@ -1,0 +1,992 @@
+diff -ruN a/src/dtls.c b/src/dtls.c
+--- a/src/dtls.c
++++ b/src/dtls.c
+@@ -17,6 +17,7 @@
+ #include "dtls.h"
+ #include "rtcp.h"
+ #include "events.h"
++#include "metrics.h"
+
+ #include <openssl/err.h>
+ #include <openssl/bn.h>
+@@ -1086,6 +1087,8 @@
+ 		return;
+ 	}
+ 	JANUS_LOG(LOG_VERB, "[%"SCNu64"] DTLS alert triggered on stream %u (component %u), closing...\n", handle->handle_id, pc->stream_id, pc->component_id);
++	if(dtls->dtls_state != JANUS_DTLS_STATE_CONNECTED && !janus_flags_is_set(&handle->webrtc_flags, JANUS_ICE_HANDLE_WEBRTC_ALERT))
++		janus_metrics_add(janus_metrics.dtls_failures, 1);
+ 	janus_ice_webrtc_hangup(handle, "DTLS alert");
+ }
+
+@@ -1177,6 +1180,7 @@
+ 		/* FIXME Should we really give up after 20 seconds waiting for DTLS? */
+ 		JANUS_LOG(LOG_ERR, "[%"SCNu64"] DTLS taking too much time for component %d in stream %d...\n",
+ 			handle->handle_id, pc->component_id, pc->stream_id);
++		janus_metrics_add(janus_metrics.dtls_failures, 1);
+ 		janus_ice_webrtc_hangup(handle, "DTLS timeout");
+ 		goto stoptimer;
+ 	}
+@@ -1204,6 +1208,7 @@
+ 			/* DTLSv1_handle_timeout returned an unrecoverable error, fail right away
+ 			 * Ref.: https://webrtc-review.googlesource.com/c/src/+/260100 */
+ 			JANUS_LOG(LOG_ERR, "[%"SCNu64"] DTLSv1_handle_timeout failed...\n", handle->handle_id);
++			janus_metrics_add(janus_metrics.dtls_failures, 1);
+ 			janus_ice_webrtc_hangup(handle, "DTLS error");
+ 			goto stoptimer;
+ 		}
+diff -ruN a/src/ice.c b/src/ice.c
+--- a/src/ice.c
++++ b/src/ice.c
+@@ -38,6 +38,7 @@
+ #include "apierror.h"
+ #include "ip-utils.h"
+ #include "events.h"
++#include "metrics.h"
+
+ /* STUN server/port, if any */
+ static char *janus_stun_server = NULL;
+@@ -1651,6 +1652,8 @@
+ 	JANUS_LOG(LOG_VERB, "[%"SCNu64"] Hanging up PeerConnection because of a %s\n",
+ 		handle->handle_id, reason);
+ 	handle->hangup_reason = reason;
++	if(handle->agent_created)
++		janus_metrics_hangup(reason);
+ 	/* Let's message the loop, we'll notify the plugin from there */
+ 	if(handle->queued_packets != NULL) {
+ #if GLIB_CHECK_VERSION(2, 46, 0)
+@@ -1660,8 +1663,10 @@
+ #endif
+ 		g_main_context_wakeup(handle->mainctx);
+ 	}
+-	if(g_atomic_int_dec_and_test(&handle->has_pc))
++	if(g_atomic_int_dec_and_test(&handle->has_pc)) {
+ 		g_atomic_int_dec_and_test(&pc_num);
++		janus_metrics_add(janus_metrics.pc_usec, janus_get_monotonic_time() - handle->pc_up_time);
++	}
+ }
+
+ static void janus_ice_webrtc_free(janus_ice_handle *handle) {
+@@ -1915,8 +1920,43 @@
+ 	janus_refcount_decrease(&medium->ref);
+ }
+
++static void janus_ice_metrics_value(guint64 *counter, guint64 *last, guint64 cur) {
++	guint64 delta = (cur >= *last) ? cur - *last : cur;
++	*last = cur;
++	if(delta > 0)
++		janus_metrics_add(*counter, delta);
++}
++
++static void janus_ice_metrics_lost(guint64 *counter, gint64 *last, gint64 cur) {
++	if(cur > *last)
++		janus_metrics_add(*counter, cur - *last);
++	*last = cur;
++}
++
++static void janus_ice_metrics_medium(janus_ice_peerconnection_medium *medium) {
++	if(medium->type != JANUS_MEDIA_AUDIO && medium->type != JANUS_MEDIA_VIDEO)
++		return;
++	int m = (medium->type == JANUS_MEDIA_VIDEO);
++	int v;
++	for(v = 0; v < 3; v++) {
++		janus_ice_metrics_last *l = &medium->metrics_last[v];
++		janus_rtcp_context *ctx = medium->rtcp_ctx[v];
++		int32_t lost_in = ctx ? janus_rtcp_context_get_lost_all(ctx, FALSE) : 0;
++		int32_t lost_out = ctx ? janus_rtcp_context_get_lost_all(ctx, TRUE) : 0;
++		janus_ice_metrics_value(&janus_metrics.bytes[0][m], &l->bytes[0], medium->in_stats.info[v].bytes);
++		janus_ice_metrics_value(&janus_metrics.bytes[1][m], &l->bytes[1], medium->out_stats.info[v].bytes);
++		janus_ice_metrics_value(&janus_metrics.packets[0][m], &l->packets[0], medium->in_stats.info[v].packets);
++		janus_ice_metrics_value(&janus_metrics.packets[1][m], &l->packets[1], medium->out_stats.info[v].packets);
++		janus_ice_metrics_value(&janus_metrics.nacks[0], &l->nacks[0], medium->in_stats.info[v].nacks);
++		janus_ice_metrics_value(&janus_metrics.nacks[1], &l->nacks[1], medium->out_stats.info[v].nacks);
++		janus_ice_metrics_lost(&janus_metrics.lost[0], &l->lost[0], lost_in);
++		janus_ice_metrics_lost(&janus_metrics.lost[1], &l->lost[1], lost_out);
++	}
++}
++
+ static void janus_ice_peerconnection_medium_free(const janus_refcount *medium_ref) {
+ 	janus_ice_peerconnection_medium *medium = janus_refcount_containerof(medium_ref, janus_ice_peerconnection_medium, ref);
++	janus_ice_metrics_medium(medium);
+ 	g_free(medium->mid);
+ 	g_free(medium->msid);
+ 	g_free(medium->mstid);
+@@ -2152,6 +2192,7 @@
+ 		if(prev_state == NICE_COMPONENT_STATE_CONNECTED || prev_state == NICE_COMPONENT_STATE_READY) {
+ 			/* Failed after connected/ready means consent freshness detected something broken:
+ 			 * notify the user via a Janus API event and then fire the 'failed' timer as sual */
++			janus_metrics_add(janus_metrics.ice_failed, 1);
+ 			janus_ice_notify_ice_failed(handle);
+ 			/* Check if we need to hangup right away, rather than start the grace period */
+ 			if(janus_ice_hangup_on_failed && pc->icefailed_detected == 0) {
+@@ -3258,6 +3299,7 @@
+ 						}
+ 					}
+ 					medium->retransmit_recent_cnt += retransmits_cnt;
++					janus_metrics_add(janus_metrics.retransmitted, retransmits_cnt);
+ 					/* FIXME Remove the NACK compound packet, we've handled it */
+ 					buflen = janus_rtcp_remove_nacks(buf, buflen);
+ 					/* Update stats */
+@@ -4441,6 +4483,7 @@
+ 		medium = g_hash_table_lookup(pc->media, GUINT_TO_POINTER(mi));
+ 		if(!medium)
+ 			continue;
++		janus_ice_metrics_medium(medium);
+ 		int vindex = 0;
+ 		for(vindex=0; vindex < 3; vindex++) {
+ 			if(vindex > 0 && (medium->type != JANUS_MEDIA_VIDEO || medium->rtcp_ctx[1] == NULL))
+@@ -4733,6 +4776,7 @@
+ 	}
+ 	gint64 age = (janus_get_monotonic_time() - pkt->added);
+ 	if(age > G_USEC_PER_SEC) {
++		janus_metrics_add(janus_metrics.dropped, 1);
+ 		JANUS_LOG(LOG_WARN, "[%"SCNu64"] Discarding too old outgoing packet (age=%"SCNi64"us)\n", handle->handle_id, age);
+ 		janus_ice_free_queued_packet(pkt);
+ 		return G_SOURCE_CONTINUE;
+@@ -4775,6 +4819,7 @@
+ 			/* Already SRTCP */
+ 			int sent = nice_agent_send(handle->agent, pc->stream_id, pc->component_id, pkt->length, (const gchar *)pkt->data);
+ 			if(sent < pkt->length) {
++				janus_metrics_add(janus_metrics.short_sends, 1);
+ 				JANUS_LOG(LOG_ERR, "[%"SCNu64"] ... only sent %d bytes? (was %d)\n", handle->handle_id, sent, pkt->length);
+ 			}
+ 		} else {
+@@ -4854,6 +4899,7 @@
+ 				/* Shoot! */
+ 				int sent = nice_agent_send(handle->agent, pc->stream_id, pc->component_id, protected, pkt->data);
+ 				if(sent < protected) {
++					janus_metrics_add(janus_metrics.short_sends, 1);
+ 					JANUS_LOG(LOG_ERR, "[%"SCNu64"] ... only sent %d bytes? (was %d)\n", handle->handle_id, sent, protected);
+ 				}
+ 			}
+@@ -4884,6 +4930,7 @@
+ 				JANUS_LOG(LOG_HUGE, "[%"SCNu64"] ... Retransmitting seq.nr %"SCNu16"\n\n", handle->handle_id, ntohs(header->seq_number));
+ 				int sent = nice_agent_send(handle->agent, pc->stream_id, pc->component_id, pkt->length, (const gchar *)pkt->data);
+ 				if(sent < pkt->length) {
++					janus_metrics_add(janus_metrics.short_sends, 1);
+ 					JANUS_LOG(LOG_ERR, "[%"SCNu64"] ... only sent %d bytes? (was %d)\n", handle->handle_id, sent, pkt->length);
+ 				}
+ 			} else {
+@@ -4987,6 +5034,7 @@
+ 					/* Shoot! */
+ 					int sent = nice_agent_send(handle->agent, pc->stream_id, pc->component_id, protected, pkt->data);
+ 					if(sent < protected) {
++						janus_metrics_add(janus_metrics.short_sends, 1);
+ 						JANUS_LOG(LOG_ERR, "[%"SCNu64"] ... only sent %d bytes? (was %d)\n", handle->handle_id, sent, protected);
+ 					}
+ 					/* Update stats */
+@@ -5364,6 +5412,8 @@
+ 		janus_events_notify_handlers(JANUS_EVENT_TYPE_WEBRTC, JANUS_EVENT_SUBTYPE_WEBRTC_STATE,
+ 			session->session_id, handle->handle_id, handle->opaque_id, info);
+ 	}
++	handle->pc_up_time = janus_get_monotonic_time();
+ 	g_atomic_int_set(&handle->has_pc, 1);
+ 	g_atomic_int_inc(&pc_num);
++	janus_metrics_add(janus_metrics.pc_up, 1);
+ }
+diff -ruN a/src/ice.h b/src/ice.h
+--- a/src/ice.h
++++ b/src/ice.h
+@@ -311,6 +311,11 @@
+ 	guint32 nacks;
+ } janus_ice_stats_info;
+
++typedef struct janus_ice_metrics_last {
++	guint64 bytes[2], packets[2], nacks[2];
++	gint64 lost[2];
++} janus_ice_metrics_last;
++
+ /*! \brief Janus media statistics container
+  * \note To improve with more stuff */
+ typedef struct janus_ice_stats {
+@@ -425,6 +430,7 @@
+ 	janus_mutex mutex;
+ 	/*! \brief Atomic flag to check whether a PeerConnection was established */
+ 	volatile gint has_pc;
++	gint64 pc_up_time;
+ 	/*! \brief Whether a close_pc was requested recently on the PeerConnection */
+ 	volatile gint closepc;
+ 	/*! \brief Atomic flag to check if this instance has been destroyed */
+@@ -633,6 +639,7 @@
+ 	janus_ice_stats in_stats;
+ 	/*! \brief Stats for outgoing data (audio/video/data) */
+ 	janus_ice_stats out_stats;
++	janus_ice_metrics_last metrics_last[3];
+ 	/*! \brief Helper flag to avoid flooding the console with the same error all over again */
+ 	gboolean noerrorlog;
+ 	/*! \brief Mutex to lock/unlock this medium */
+diff -ruN a/src/janus.c b/src/janus.c
+--- a/src/janus.c
++++ b/src/janus.c
+@@ -43,6 +43,7 @@
+ #include "auth.h"
+ #include "record.h"
+ #include "events.h"
++#include "metrics.h"
+
+
+ #define JANUS_NAME				"Janus WebRTC Server"
+@@ -1319,6 +1320,7 @@
+ 			ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_PLUGIN_ATTACH, "Couldn't attach to plugin: error '%d'", error);
+ 			goto jsondone;
+ 		}
++		janus_metrics_attached(plugin_t->get_package());
+ 		/* Prepare JSON reply */
+ 		json_t *reply = janus_create_message("success", session_id, transaction_text);
+ 		json_t *data = json_object();
+@@ -2226,6 +2228,18 @@
+ 			ret = janus_process_success(request, reply);
+ 			goto jsondone;
+ 		}
++		if(!strcasecmp(message_text, "metrics")) {
++			char *text = janus_metrics_collect(g_atomic_int_get(&sessions_num), g_atomic_int_get(&handles_num));
++			if(text == NULL) {
++				ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_UNKNOWN, "Metrics collection already running");
++				goto jsondone;
++			}
++			json_t *reply = janus_create_message("success", 0, transaction_text);
++			json_object_set_new(reply, "metrics", json_string(text));
++			g_free(text);
++			ret = janus_process_success(request, reply);
++			goto jsondone;
++		}
+ 		if(admin_api_secret != NULL) {
+ 			/* There's an admin/monitor secret, check that the client provided it */
+ 			json_t *secret = json_object_get(root, "admin_secret");
+@@ -3620,7 +3634,8 @@
+ 		/* Process the request synchronously only it's not a message for a plugin */
+ 		json_t *message = json_object_get(request->message, "janus");
+ 		const gchar *message_text = json_string_value(message);
+-		if(message_text && !strcasecmp(message_text, request->admin ? "message_plugin" : "message")) {
++		if(message_text && (!strcasecmp(message_text, request->admin ? "message_plugin" : "message") ||
++				(request->admin && !strcasecmp(message_text, "metrics")))) {
+ 			/* Spawn a task thread */
+ 			GError *tperror = NULL;
+ 			g_thread_pool_push(tasks, request, &tperror);
+diff -ruN a/src/Makefile.am b/src/Makefile.am
+--- a/src/Makefile.am
++++ b/src/Makefile.am
+@@ -87,6 +87,8 @@
+ 	janus.h \
+ 	log.c \
+ 	log.h \
++	metrics.c \
++	metrics.h \
+ 	mutex.h \
+ 	options.c \
+ 	options.h \
+diff -ruN a/src/metrics.c b/src/metrics.c
+--- a/src/metrics.c
++++ b/src/metrics.c
+@@ -0,0 +1,420 @@
++#include <stdio.h>
++#include <dirent.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/resource.h>
++#include <jansson.h>
++
++#include "janus.h"
++#include "ice.h"
++#include "version.h"
++#include "metrics.h"
++
++#define METRICS_PREFIX "carbonio_videoserver_"
++
++janus_metrics_counters janus_metrics;
++
++static const struct { const char *reason, *label; } hangup_reasons[JANUS_METRICS_HANGUP_REASONS] = {
++	{ "Detach", "detach" }, { "ICE failed", "ice_failed" }, { "Gathering error", "gathering_error" },
++	{ "DTLS-SRTP stack error", "dtls_srtp_stack_error" }, { "ICE gathering error", "ice_gathering_error" },
++	{ "DTLS alert", "dtls_alert" }, { "DTLS timeout", "dtls_timeout" }, { "DTLS error", "dtls_error" },
++	{ "Janus API", "janus_api" }, { "Admin API", "admin_api" }, { "Close PC", "close_pc" }
++};
++
++static const char *attached_labels[3] = { "videoroom", "audiobridge", "other" };
++
++void janus_metrics_hangup(const char *reason) {
++	int i = 0;
++	while(i < JANUS_METRICS_HANGUP_REASONS && (reason == NULL || strcmp(reason, hangup_reasons[i].reason)))
++		i++;
++	janus_metrics_add(janus_metrics.hangups[i], 1);
++}
++
++void janus_metrics_attached(const char *package) {
++	int i = 2;
++	if(package != NULL) {
++		if(!strcmp(package, "janus.plugin.videoroom"))
++			i = 0;
++		else if(!strcmp(package, "janus.plugin.audiobridge"))
++			i = 1;
++	}
++	janus_metrics_add(janus_metrics.attached[i], 1);
++}
++
++enum { CLASS_HLOOP, CLASS_MIXER_ROOM, CLASS_MIXER_PART, CLASS_VHELP, CLASS_HTTP, CLASS_OTHER, CLASSES };
++static const char *class_names[CLASSES] = { "hloop", "mixer_room", "mixer_participant", "vhelp", "http", "other" };
++
++typedef struct metrics_tid {
++	guint64 cpu, wait;
++	guint gen;
++} metrics_tid;
++
++static volatile gint metrics_busy = 0;
++static GHashTable *tids = NULL;
++static guint tids_gen = 0;
++static guint64 class_cpu[CLASSES], class_wait[CLASSES];
++static guint64 *loop_cpu = NULL, *loop_wait = NULL;
++static guint loop_cap = 0;
++
++typedef struct metrics_plugin {
++	gboolean present;
++	gint64 rooms, empty, max, a, b, subscribers;
++} metrics_plugin;
++
++typedef struct metrics_snapshot {
++	gint sessions, handles;
++	guint64 cpu_ns, rss, hwm, vsize, start, fds, maxfds, threads;
++	guint class_n[CLASSES];
++	guint nloops;
++	gint64 *loop_handles;
++	metrics_plugin vr, ab;
++	guint64 duration_us;
++} metrics_snapshot;
++
++static gboolean metrics_read(const char *path, char *buf, size_t len) {
++	int fd = open(path, O_RDONLY | O_CLOEXEC);
++	if(fd < 0)
++		return FALSE;
++	ssize_t n = read(fd, buf, len - 1);
++	close(fd);
++	if(n <= 0)
++		return FALSE;
++	buf[n] = '\0';
++	return TRUE;
++}
++
++static guint64 metrics_status_kb(const char *status, const char *key) {
++	const char *p = strstr(status, key);
++	return p ? g_ascii_strtoull(p + strlen(key), NULL, 10) : 0;
++}
++
++static void metrics_process(metrics_snapshot *s) {
++	char buf[8192];
++	long hz = sysconf(_SC_CLK_TCK);
++	if(hz <= 0)
++		hz = 100;
++	if(metrics_read("/proc/self/stat", buf, sizeof(buf))) {
++		char *p = strrchr(buf, ')');
++		unsigned long long utime = 0, stime = 0, starttime = 0, vsize = 0;
++		if(p && sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu %*d %*d %*d %*d %*d %*d %llu %llu",
++				&utime, &stime, &starttime, &vsize) == 4) {
++			s->cpu_ns = (guint64)(utime + stime) * (1000000000ULL / hz);
++			s->vsize = vsize;
++			FILE *f = fopen("/proc/stat", "re");
++			if(f) {
++				char line[256];
++				while(fgets(line, sizeof(line), f)) {
++					if(!strncmp(line, "btime ", 6)) {
++						s->start = g_ascii_strtoull(line + 6, NULL, 10) + starttime / hz;
++						break;
++					}
++				}
++				fclose(f);
++			}
++		}
++	}
++	if(metrics_read("/proc/self/status", buf, sizeof(buf))) {
++		s->rss = metrics_status_kb(buf, "VmRSS:") * 1024;
++		s->hwm = metrics_status_kb(buf, "VmHWM:") * 1024;
++		const char *t = strstr(buf, "Threads:");
++		if(t)
++			s->threads = g_ascii_strtoull(t + 8, NULL, 10);
++		guint64 vm = metrics_status_kb(buf, "VmSize:") * 1024;
++		if(vm)
++			s->vsize = vm;
++	}
++	DIR *d = opendir("/proc/self/fd");
++	if(d) {
++		while(readdir(d) != NULL)
++			s->fds++;
++		closedir(d);
++		s->fds = s->fds > 3 ? s->fds - 3 : 0;
++	}
++	struct rlimit rl;
++	if(getrlimit(RLIMIT_NOFILE, &rl) == 0)
++		s->maxfds = rl.rlim_cur;
++}
++
++static int metrics_classify(const char *comm, int *loop) {
++	*loop = -1;
++	if(!strncmp(comm, "hloop ", 6)) {
++		char *end = NULL;
++		guint64 n = g_ascii_strtoull(comm + 6, &end, 10);
++		if(end != comm + 6 && *end == '\0' && n < 100000)
++			*loop = (int)n;
++		return CLASS_HLOOP;
++	}
++	if(!strncmp(comm, "mixer ", 6))
++		return strchr(comm + 6, ' ') ? CLASS_MIXER_PART : CLASS_MIXER_ROOM;
++	if(!strncmp(comm, "vhelp ", 6))
++		return CLASS_VHELP;
++	if(!strncmp(comm, "MHD-", 4) || !strcmp(comm, "http timer"))
++		return CLASS_HTTP;
++	return CLASS_OTHER;
++}
++
++static void metrics_threads(metrics_snapshot *s) {
++	if(tids == NULL)
++		tids = g_hash_table_new_full(NULL, NULL, NULL, g_free);
++	if(s->nloops > loop_cap) {
++		loop_cpu = g_renew(guint64, loop_cpu, s->nloops);
++		loop_wait = g_renew(guint64, loop_wait, s->nloops);
++		memset(loop_cpu + loop_cap, 0, (s->nloops - loop_cap) * sizeof(guint64));
++		memset(loop_wait + loop_cap, 0, (s->nloops - loop_cap) * sizeof(guint64));
++		loop_cap = s->nloops;
++	}
++	tids_gen++;
++	DIR *d = opendir("/proc/self/task");
++	if(d) {
++		struct dirent *e;
++		while((e = readdir(d)) != NULL) {
++			if(e->d_name[0] == '.')
++				continue;
++			int tid = atoi(e->d_name);
++			char path[64], comm[64], sched[128];
++			g_snprintf(path, sizeof(path), "/proc/self/task/%d/comm", tid);
++			if(!metrics_read(path, comm, sizeof(comm)))
++				continue;
++			char *nl = strchr(comm, '\n');
++			if(nl)
++				*nl = '\0';
++			g_snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", tid);
++			if(!metrics_read(path, sched, sizeof(sched)))
++				continue;
++			unsigned long long cpu = 0, wait = 0;
++			if(sscanf(sched, "%llu %llu", &cpu, &wait) != 2)
++				continue;
++			int loop = -1;
++			int cls = metrics_classify(comm, &loop);
++			metrics_tid *t = g_hash_table_lookup(tids, GINT_TO_POINTER(tid));
++			guint64 dcpu = cpu, dwait = wait;
++			if(t == NULL) {
++				t = g_malloc0(sizeof(metrics_tid));
++				g_hash_table_insert(tids, GINT_TO_POINTER(tid), t);
++			} else if(cpu >= t->cpu && wait >= t->wait) {
++				dcpu = cpu - t->cpu;
++				dwait = wait - t->wait;
++			}
++			t->cpu = cpu;
++			t->wait = wait;
++			t->gen = tids_gen;
++			class_cpu[cls] += dcpu;
++			class_wait[cls] += dwait;
++			s->class_n[cls]++;
++			if(loop >= 0 && (guint)loop < s->nloops) {
++				loop_cpu[loop] += dcpu;
++				loop_wait[loop] += dwait;
++			}
++		}
++		closedir(d);
++	}
++	GHashTableIter iter;
++	gpointer key, value;
++	g_hash_table_iter_init(&iter, tids);
++	while(g_hash_table_iter_next(&iter, &key, &value)) {
++		if(((metrics_tid *)value)->gen != tids_gen)
++			g_hash_table_iter_remove(&iter);
++	}
++}
++
++static void metrics_loops(metrics_snapshot *s) {
++	json_t *list = janus_ice_static_event_loops_info();
++	size_t n = json_array_size(list);
++	s->loop_handles = g_new0(gint64, n ? n : 1);
++	s->nloops = (guint)n;
++	size_t i;
++	for(i = 0; i < n; i++) {
++		json_t *l = json_array_get(list, i);
++		json_int_t id = json_integer_value(json_object_get(l, "id"));
++		if(id >= 0 && (size_t)id < n)
++			s->loop_handles[id] = json_integer_value(json_object_get(l, "handles"));
++	}
++	json_decref(list);
++}
++
++static void metrics_plugin_query(const char *package, metrics_plugin *out, const char *a, const char *b) {
++	janus_plugin *plugin = janus_plugin_find(package);
++	if(plugin == NULL || plugin->handle_admin_message == NULL)
++		return;
++	json_t *query = json_pack("{ss}", "request", "metrics");
++	json_t *response = plugin->handle_admin_message(query);
++	json_decref(query);
++	if(response == NULL)
++		return;
++	if(json_is_object(response) && json_object_get(response, "rooms") != NULL) {
++		out->present = TRUE;
++		out->rooms = json_integer_value(json_object_get(response, "rooms"));
++		out->empty = json_integer_value(json_object_get(response, "rooms_empty"));
++		out->max = json_integer_value(json_object_get(response, "room_participants_max"));
++		out->a = json_integer_value(json_object_get(response, a));
++		out->b = json_integer_value(json_object_get(response, b));
++		out->subscribers = json_integer_value(json_object_get(response, "subscribers"));
++	}
++	json_decref(response);
++}
++
++static void metrics_family(GString *o, const char *name, const char *type, const char *help) {
++	g_string_append_printf(o, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, type);
++}
++
++static void metrics_u64(GString *o, const char *name, const char *labels, guint64 v) {
++	g_string_append_printf(o, "%s%s %"G_GUINT64_FORMAT"\n", name, labels, v);
++}
++
++static void metrics_ns(GString *o, const char *name, const char *labels, guint64 ns) {
++	g_string_append_printf(o, "%s%s %"G_GUINT64_FORMAT".%09"G_GUINT64_FORMAT"\n", name, labels, (guint64)(ns / 1000000000ULL), (guint64)(ns % 1000000000ULL));
++}
++
++#define LBL(fmt, ...) (g_snprintf(lbl, sizeof(lbl), fmt, __VA_ARGS__), lbl)
++#define CTR(n) __atomic_load_n(&(n), __ATOMIC_RELAXED)
++
++static void metrics_render(GString *o, metrics_snapshot *s) {
++	char lbl[128];
++	int i, j;
++	metrics_family(o, "process_cpu_seconds_total", "counter", "Total user and system CPU time spent in seconds.");
++	metrics_ns(o, "process_cpu_seconds_total", "", s->cpu_ns);
++	metrics_family(o, "process_resident_memory_bytes", "gauge", "Resident memory size in bytes.");
++	metrics_u64(o, "process_resident_memory_bytes", "", s->rss);
++	metrics_family(o, "process_virtual_memory_bytes", "gauge", "Virtual memory size in bytes.");
++	metrics_u64(o, "process_virtual_memory_bytes", "", s->vsize);
++	metrics_family(o, "process_start_time_seconds", "gauge", "Start time of the process since unix epoch in seconds.");
++	metrics_u64(o, "process_start_time_seconds", "", s->start);
++	metrics_family(o, "process_open_fds", "gauge", "Number of open file descriptors.");
++	metrics_u64(o, "process_open_fds", "", s->fds);
++	metrics_family(o, "process_max_fds", "gauge", "Soft limit of open file descriptors.");
++	metrics_u64(o, "process_max_fds", "", s->maxfds);
++	metrics_family(o, "process_threads", "gauge", "Number of OS threads in the process.");
++	metrics_u64(o, "process_threads", "", s->threads);
++
++	metrics_family(o, METRICS_PREFIX"build_info", "gauge", "Janus build information.");
++	metrics_u64(o, METRICS_PREFIX"build_info", LBL("{version=\"%s\"}", janus_version_string), 1);
++	metrics_family(o, METRICS_PREFIX"process_resident_memory_peak_bytes", "gauge", "Peak resident memory size in bytes (VmHWM).");
++	metrics_u64(o, METRICS_PREFIX"process_resident_memory_peak_bytes", "", s->hwm);
++	metrics_family(o, METRICS_PREFIX"metrics_collection_duration_seconds", "gauge", "Wall time spent collecting this scrape.");
++	metrics_ns(o, METRICS_PREFIX"metrics_collection_duration_seconds", "", s->duration_us * 1000);
++	metrics_family(o, METRICS_PREFIX"metrics_collections_rejected_total", "counter", "Scrapes answered with 503 because a collection was already running.");
++	metrics_u64(o, METRICS_PREFIX"metrics_collections_rejected_total", "", CTR(janus_metrics.rejected));
++
++	metrics_family(o, METRICS_PREFIX"sessions", "gauge", "Janus sessions.");
++	metrics_u64(o, METRICS_PREFIX"sessions", "", s->sessions > 0 ? s->sessions : 0);
++	metrics_family(o, METRICS_PREFIX"handles", "gauge", "Janus plugin handles.");
++	metrics_u64(o, METRICS_PREFIX"handles", "", s->handles > 0 ? s->handles : 0);
++	metrics_family(o, METRICS_PREFIX"peerconnections", "gauge", "Established PeerConnections.");
++	{
++		int pcs = janus_ice_get_peerconnection_num();
++		metrics_u64(o, METRICS_PREFIX"peerconnections", "", pcs > 0 ? pcs : 0);
++	}
++	metrics_family(o, METRICS_PREFIX"handles_attached_total", "counter", "Handles attached, by plugin.");
++	for(i = 0; i < 3; i++)
++		metrics_u64(o, METRICS_PREFIX"handles_attached_total", LBL("{plugin=\"%s\"}", attached_labels[i]), CTR(janus_metrics.attached[i]));
++	metrics_family(o, METRICS_PREFIX"peerconnections_established_total", "counter", "PeerConnections that completed DTLS (webrtcup).");
++	metrics_u64(o, METRICS_PREFIX"peerconnections_established_total", "", CTR(janus_metrics.pc_up));
++	metrics_family(o, METRICS_PREFIX"peerconnection_seconds_total", "counter", "Seconds PeerConnections spent up, added at hangup.");
++	metrics_ns(o, METRICS_PREFIX"peerconnection_seconds_total", "", CTR(janus_metrics.pc_usec) * 1000);
++	metrics_family(o, METRICS_PREFIX"hangups_total", "counter", "PeerConnection hangups, by reason.");
++	for(i = 0; i < JANUS_METRICS_HANGUP_REASONS; i++)
++		metrics_u64(o, METRICS_PREFIX"hangups_total", LBL("{reason=\"%s\"}", hangup_reasons[i].label), CTR(janus_metrics.hangups[i]));
++	metrics_u64(o, METRICS_PREFIX"hangups_total", "{reason=\"other\"}", CTR(janus_metrics.hangups[JANUS_METRICS_HANGUP_REASONS]));
++	metrics_family(o, METRICS_PREFIX"ice_failed_total", "counter", "ICE failures after the PeerConnection had connected.");
++	metrics_u64(o, METRICS_PREFIX"ice_failed_total", "", CTR(janus_metrics.ice_failed));
++	metrics_family(o, METRICS_PREFIX"dtls_failures_total", "counter", "DTLS handshake failures.");
++	metrics_u64(o, METRICS_PREFIX"dtls_failures_total", "", CTR(janus_metrics.dtls_failures));
++	metrics_family(o, METRICS_PREFIX"outgoing_dropped_packets_total", "counter", "Outgoing packets discarded because too old.");
++	metrics_u64(o, METRICS_PREFIX"outgoing_dropped_packets_total", "", CTR(janus_metrics.dropped));
++	metrics_family(o, METRICS_PREFIX"short_sends_total", "counter", "Sends that wrote fewer bytes than requested.");
++	metrics_u64(o, METRICS_PREFIX"short_sends_total", "", CTR(janus_metrics.short_sends));
++
++	static const char *dir[2] = { "in", "out" }, *media[2] = { "audio", "video" };
++	metrics_family(o, METRICS_PREFIX"media_bytes_total", "counter", "Media bytes, by direction and medium.");
++	for(i = 0; i < 2; i++)
++		for(j = 0; j < 2; j++)
++			metrics_u64(o, METRICS_PREFIX"media_bytes_total", LBL("{direction=\"%s\",media=\"%s\"}", dir[i], media[j]), CTR(janus_metrics.bytes[i][j]));
++	metrics_family(o, METRICS_PREFIX"media_packets_total", "counter", "Media packets, by direction and medium.");
++	for(i = 0; i < 2; i++)
++		for(j = 0; j < 2; j++)
++			metrics_u64(o, METRICS_PREFIX"media_packets_total", LBL("{direction=\"%s\",media=\"%s\"}", dir[i], media[j]), CTR(janus_metrics.packets[i][j]));
++	metrics_family(o, METRICS_PREFIX"media_nacks_total", "counter", "NACKs: in received from peers, out sent by Janus.");
++	for(i = 0; i < 2; i++)
++		metrics_u64(o, METRICS_PREFIX"media_nacks_total", LBL("{direction=\"%s\"}", dir[i]), CTR(janus_metrics.nacks[i]));
++	metrics_family(o, METRICS_PREFIX"media_lost_packets_total", "counter", "Lost packets: in on streams Janus receives, out reported by remote receivers.");
++	for(i = 0; i < 2; i++)
++		metrics_u64(o, METRICS_PREFIX"media_lost_packets_total", LBL("{direction=\"%s\"}", dir[i]), CTR(janus_metrics.lost[i]));
++	metrics_family(o, METRICS_PREFIX"media_retransmitted_packets_total", "counter", "Packets scheduled for retransmission after a NACK.");
++	metrics_u64(o, METRICS_PREFIX"media_retransmitted_packets_total", "", CTR(janus_metrics.retransmitted));
++
++	metrics_family(o, METRICS_PREFIX"event_loop_handles", "gauge", "Handles on each static event loop.");
++	for(i = 0; i < (int)s->nloops; i++)
++		metrics_u64(o, METRICS_PREFIX"event_loop_handles", LBL("{loop=\"%d\"}", i), s->loop_handles[i]);
++	metrics_family(o, METRICS_PREFIX"event_loop_cpu_seconds_total", "counter", "CPU time of each static event loop thread. Threads that exit between two scrapes lose the time since the previous scrape.");
++	for(i = 0; i < (int)s->nloops; i++)
++		metrics_ns(o, METRICS_PREFIX"event_loop_cpu_seconds_total", LBL("{loop=\"%d\"}", i), loop_cpu[i]);
++	metrics_family(o, METRICS_PREFIX"event_loop_wait_seconds_total", "counter", "Run-queue wait of each static event loop thread. Threads that exit between two scrapes lose the time since the previous scrape.");
++	for(i = 0; i < (int)s->nloops; i++)
++		metrics_ns(o, METRICS_PREFIX"event_loop_wait_seconds_total", LBL("{loop=\"%d\"}", i), loop_wait[i]);
++	metrics_family(o, METRICS_PREFIX"threads", "gauge", "Threads by class.");
++	for(i = 0; i < CLASSES; i++)
++		metrics_u64(o, METRICS_PREFIX"threads", LBL("{class=\"%s\"}", class_names[i]), s->class_n[i]);
++	metrics_family(o, METRICS_PREFIX"thread_cpu_seconds_total", "counter", "CPU time by thread class, accumulated per thread. Threads that exit between two scrapes lose the time since the previous scrape.");
++	for(i = 0; i < CLASSES; i++)
++		metrics_ns(o, METRICS_PREFIX"thread_cpu_seconds_total", LBL("{class=\"%s\"}", class_names[i]), class_cpu[i]);
++	metrics_family(o, METRICS_PREFIX"thread_wait_seconds_total", "counter", "Run-queue wait by thread class, accumulated per thread. Threads that exit between two scrapes lose the time since the previous scrape.");
++	for(i = 0; i < CLASSES; i++)
++		metrics_ns(o, METRICS_PREFIX"thread_wait_seconds_total", LBL("{class=\"%s\"}", class_names[i]), class_wait[i]);
++
++	metrics_family(o, METRICS_PREFIX"rooms", "gauge", "Rooms, by plugin.");
++	if(s->vr.present)
++		metrics_u64(o, METRICS_PREFIX"rooms", "{plugin=\"videoroom\"}", s->vr.rooms);
++	if(s->ab.present)
++		metrics_u64(o, METRICS_PREFIX"rooms", "{plugin=\"audiobridge\"}", s->ab.rooms);
++	metrics_family(o, METRICS_PREFIX"rooms_empty", "gauge", "Rooms without participants, by plugin.");
++	if(s->vr.present)
++		metrics_u64(o, METRICS_PREFIX"rooms_empty", "{plugin=\"videoroom\"}", s->vr.empty);
++	if(s->ab.present)
++		metrics_u64(o, METRICS_PREFIX"rooms_empty", "{plugin=\"audiobridge\"}", s->ab.empty);
++	metrics_family(o, METRICS_PREFIX"room_participants_max", "gauge", "Participants in the largest room, by plugin.");
++	if(s->vr.present)
++		metrics_u64(o, METRICS_PREFIX"room_participants_max", "{plugin=\"videoroom\"}", s->vr.max);
++	if(s->ab.present)
++		metrics_u64(o, METRICS_PREFIX"room_participants_max", "{plugin=\"audiobridge\"}", s->ab.max);
++	metrics_family(o, METRICS_PREFIX"audiobridge_participants", "gauge", "AudioBridge participants, by muted state.");
++	if(s->ab.present) {
++		metrics_u64(o, METRICS_PREFIX"audiobridge_participants", "{muted=\"true\"}", s->ab.a);
++		metrics_u64(o, METRICS_PREFIX"audiobridge_participants", "{muted=\"false\"}", s->ab.b);
++	}
++	metrics_family(o, METRICS_PREFIX"videoroom_publishers", "gauge", "VideoRoom participants, active when publishing media.");
++	if(s->vr.present) {
++		metrics_u64(o, METRICS_PREFIX"videoroom_publishers", "{active=\"true\"}", s->vr.a);
++		metrics_u64(o, METRICS_PREFIX"videoroom_publishers", "{active=\"false\"}", s->vr.b);
++	}
++	metrics_family(o, METRICS_PREFIX"videoroom_subscribers", "gauge", "VideoRoom subscribers.");
++	if(s->vr.present)
++		metrics_u64(o, METRICS_PREFIX"videoroom_subscribers", "", s->vr.subscribers);
++}
++
++static char *janus_metrics_run(gint sessions, gint handles) {
++	gint64 t0 = g_get_monotonic_time();
++	metrics_snapshot s;
++	memset(&s, 0, sizeof(s));
++	s.sessions = sessions;
++	s.handles = handles;
++	metrics_process(&s);
++	metrics_loops(&s);
++	metrics_threads(&s);
++	metrics_plugin_query("janus.plugin.videoroom", &s.vr, "publishers_active", "publishers_inactive");
++	metrics_plugin_query("janus.plugin.audiobridge", &s.ab, "participants_muted", "participants_unmuted");
++	s.duration_us = g_get_monotonic_time() - t0;
++	GString *out = g_string_sized_new(16384);
++	metrics_render(out, &s);
++	g_free(s.loop_handles);
++	return g_string_free(out, FALSE);
++}
++
++char *janus_metrics_collect(gint sessions, gint handles) {
++	if(!g_atomic_int_compare_and_exchange(&metrics_busy, 0, 1)) {
++		janus_metrics_add(janus_metrics.rejected, 1);
++		return NULL;
++	}
++	char *text = janus_metrics_run(sessions, handles);
++	g_atomic_int_set(&metrics_busy, 0);
++	return text;
++}
+diff -ruN a/src/metrics.h b/src/metrics.h
+--- a/src/metrics.h
++++ b/src/metrics.h
+@@ -0,0 +1,24 @@
++#ifndef JANUS_METRICS_H
++#define JANUS_METRICS_H
++
++#include <glib.h>
++
++#define JANUS_METRICS_HANGUP_REASONS 11
++
++typedef struct janus_metrics_counters {
++	guint64 pc_up, pc_usec, ice_failed, dtls_failures, dropped, short_sends, retransmitted, rejected;
++	guint64 hangups[JANUS_METRICS_HANGUP_REASONS + 1];
++	guint64 attached[3];
++	guint64 bytes[2][2], packets[2][2];
++	guint64 nacks[2], lost[2];
++} janus_metrics_counters;
++
++extern janus_metrics_counters janus_metrics;
++
++#define janus_metrics_add(counter, n) __atomic_fetch_add(&(counter), (guint64)(n), __ATOMIC_RELAXED)
++
++void janus_metrics_hangup(const char *reason);
++void janus_metrics_attached(const char *package);
++char *janus_metrics_collect(gint sessions, gint handles);
++
++#endif
+diff -ruN a/src/plugins/janus_audiobridge.c b/src/plugins/janus_audiobridge.c
+--- a/src/plugins/janus_audiobridge.c
++++ b/src/plugins/janus_audiobridge.c
+@@ -6418,6 +6418,50 @@
+
+ }
+
++static json_t *janus_audiobridge_metrics(void) {
++	GPtrArray *snapshot = g_ptr_array_new();
++	janus_mutex_lock(&rooms_mutex);
++	GHashTableIter iter;
++	gpointer value;
++	g_hash_table_iter_init(&iter, rooms);
++	while(g_hash_table_iter_next(&iter, NULL, &value)) {
++		janus_audiobridge_room *room = value;
++		if(room == NULL || g_atomic_int_get(&room->destroyed))
++			continue;
++		janus_refcount_increase(&room->ref);
++		g_ptr_array_add(snapshot, room);
++	}
++	janus_mutex_unlock(&rooms_mutex);
++	json_int_t empty = 0, largest = 0, muted = 0, unmuted = 0;
++	guint i;
++	for(i = 0; i < snapshot->len; i++) {
++		janus_audiobridge_room *room = g_ptr_array_index(snapshot, i);
++		json_int_t count = 0;
++		janus_mutex_lock(&room->mutex);
++		GHashTableIter piter;
++		gpointer pvalue;
++		g_hash_table_iter_init(&piter, room->participants);
++		while(g_hash_table_iter_next(&piter, NULL, &pvalue)) {
++			janus_audiobridge_participant *p = pvalue;
++			count++;
++			if(p->muted)
++				muted++;
++			else
++				unmuted++;
++		}
++		janus_mutex_unlock(&room->mutex);
++		if(count == 0)
++			empty++;
++		if(count > largest)
++			largest = count;
++		janus_refcount_decrease(&room->ref);
++	}
++	json_int_t rooms_count = snapshot->len;
++	g_ptr_array_free(snapshot, TRUE);
++	return json_pack("{sIsIsIsIsI}", "rooms", rooms_count, "rooms_empty", empty,
++		"room_participants_max", largest, "participants_muted", muted, "participants_unmuted", unmuted);
++}
++
+ json_t *janus_audiobridge_handle_admin_message(json_t *message) {
+ 	/* Some requests (e.g., 'create' and 'destroy') can be handled via Admin API */
+ 	int error_code = 0;
+@@ -6431,6 +6475,10 @@
+ 		goto admin_response;
+ 	json_t *request = json_object_get(message, "request");
+ 	const char *request_text = json_string_value(request);
++	if(!strcasecmp(request_text, "metrics")) {
++		response = janus_audiobridge_metrics();
++		goto admin_response;
++	}
+ 	if((response = janus_audiobridge_process_synchronous_request(NULL, message)) != NULL) {
+ 		/* We got a response, send it back */
+ 		goto admin_response;
+diff -ruN a/src/plugins/janus_videoroom.c b/src/plugins/janus_videoroom.c
+--- a/src/plugins/janus_videoroom.c
++++ b/src/plugins/janus_videoroom.c
+@@ -2698,8 +2698,10 @@
+ 		janus_refcount_decrease(&s->ref);
+ }
+
++static volatile gint subscribers_num = 0;
+ static void janus_videoroom_subscriber_free(const janus_refcount *s_ref) {
+ 	janus_videoroom_subscriber *s = janus_refcount_containerof(s_ref, janus_videoroom_subscriber, ref);
++	g_atomic_int_dec_and_test(&subscribers_num);
+ 	/* This subscriber can be destroyed, free all the resources */
+ 	g_free(s->room_id_str);
+ 	g_list_free_full(s->streams, (GDestroyNotify)(janus_videoroom_subscriber_stream_destroy));
+@@ -8646,6 +8648,51 @@
+
+ }
+
++static json_t *janus_videoroom_metrics(void) {
++	GPtrArray *snapshot = g_ptr_array_new();
++	janus_mutex_lock(&rooms_mutex);
++	GHashTableIter iter;
++	gpointer value;
++	g_hash_table_iter_init(&iter, rooms);
++	while(g_hash_table_iter_next(&iter, NULL, &value)) {
++		janus_videoroom *room = value;
++		if(room == NULL || g_atomic_int_get(&room->destroyed))
++			continue;
++		janus_refcount_increase(&room->ref);
++		g_ptr_array_add(snapshot, room);
++	}
++	janus_mutex_unlock(&rooms_mutex);
++	json_int_t empty = 0, largest = 0, active = 0, inactive = 0;
++	guint i;
++	for(i = 0; i < snapshot->len; i++) {
++		janus_videoroom *room = g_ptr_array_index(snapshot, i);
++		json_int_t count = 0;
++		janus_mutex_lock(&room->mutex);
++		GHashTableIter piter;
++		gpointer pvalue;
++		g_hash_table_iter_init(&piter, room->participants);
++		while(g_hash_table_iter_next(&piter, NULL, &pvalue)) {
++			janus_videoroom_publisher *p = pvalue;
++			count++;
++			if(g_atomic_int_get(&p->session->started))
++				active++;
++			else
++				inactive++;
++		}
++		janus_mutex_unlock(&room->mutex);
++		if(count == 0)
++			empty++;
++		if(count > largest)
++			largest = count;
++		janus_refcount_decrease(&room->ref);
++	}
++	json_int_t rooms_count = snapshot->len;
++	g_ptr_array_free(snapshot, TRUE);
++	return json_pack("{sIsIsIsIsIsI}", "rooms", rooms_count, "rooms_empty", empty,
++		"room_participants_max", largest, "publishers_active", active, "publishers_inactive", inactive,
++		"subscribers", (json_int_t)g_atomic_int_get(&subscribers_num));
++}
++
+ json_t *janus_videoroom_handle_admin_message(json_t *message) {
+ 	/* Some requests (e.g., 'create' and 'destroy') can be handled via Admin API */
+ 	int error_code = 0;
+@@ -8659,6 +8706,10 @@
+ 		goto admin_response;
+ 	json_t *request = json_object_get(message, "request");
+ 	const char *request_text = json_string_value(request);
++	if(!strcasecmp(request_text, "metrics")) {
++		response = janus_videoroom_metrics();
++		goto admin_response;
++	}
+ 	if((response = janus_videoroom_process_synchronous_request(NULL, message)) != NULL) {
+ 		/* We got a response, send it back */
+ 		goto admin_response;
+@@ -10440,6 +10491,7 @@
+ 				janus_mutex_unlock(&videoroom->mutex);
+ 				/* Allocate a new subscriber instance */
+ 				janus_videoroom_subscriber *subscriber = g_malloc0(sizeof(janus_videoroom_subscriber));
++				g_atomic_int_inc(&subscribers_num);
+ 				subscriber->session = session;
+ 				subscriber->room_id = videoroom->room_id;
+ 				subscriber->room_id_str = videoroom->room_id_str ? g_strdup(videoroom->room_id_str) : NULL;
+diff -ruN a/src/transports/janus_http.c b/src/transports/janus_http.c
+--- a/src/transports/janus_http.c
++++ b/src/transports/janus_http.c
+@@ -165,6 +165,8 @@
+ 	size_t resplen;						/* Length of the response in octets */
+ 	GSource *timeout;					/* Timeout monitor, if any */
+ 	volatile gint timeout_flag;			/* Whether a timeout hasn't fired yet */
++	volatile gint status;				/* HTTP status of the metrics reply once it is ready */
++	volatile gint metrics;				/* Whether this is a GET /internal/metrics request */
+ 	volatile gint destroyed;			/* Whether this session has been destroyed */
+ 	janus_refcount ref;					/* Reference counter for this message */
+ } janus_http_msg;
+@@ -292,6 +294,7 @@
+ static ssize_t janus_http_response_callback(void *cls, uint64_t pos, char *buf, size_t max);
+ /* Worker to handle requests that are actually long polls */
+ static int janus_http_notifier(janus_http_msg *msg);
++static void janus_http_metrics_store(janus_http_msg *msg, guint status, const char *text);
+ /* Helper to quickly send a success response */
+ static janus_MHD_Result janus_http_return_success(janus_transport_session *ts, char *payload);
+ /* Helper to quickly send an error response */
+@@ -1162,6 +1165,21 @@
+ 			janus_refcount_decrease(&msg->ref);
+ 			return -1;
+ 		}
++		if(g_atomic_int_get(&msg->metrics)) {
++			if(g_atomic_int_compare_and_exchange(&msg->timeout_flag, 1, 0)) {
++				g_source_destroy(msg->timeout);
++				g_source_unref(msg->timeout);
++				msg->timeout = NULL;
++				const char *text = json_string_value(json_object_get(message, "metrics"));
++				if(text != NULL)
++					janus_http_metrics_store(msg, MHD_HTTP_OK, text);
++				else
++					janus_http_metrics_store(msg, MHD_HTTP_SERVICE_UNAVAILABLE, "metrics collection already running\n");
++			}
++			json_decref(message);
++			janus_refcount_decrease(&msg->ref);
++			return 0;
++		}
+ 		if(g_atomic_int_compare_and_exchange(&msg->timeout_flag, 1, 0)) {
+ 			g_source_destroy(msg->timeout);
+ 			g_source_unref(msg->timeout);
+@@ -1969,6 +1987,45 @@
+ 		ret = MHD_queue_response(connection, MHD_HTTP_OK, response);
+ 		MHD_destroy_response(response);
+ 	}
++	if(!strcmp(url, "/internal/metrics")) {
++		if(firstround)
++			return ret;
++		if(!strcasecmp(method, "GET")) {
++			if(g_atomic_int_compare_and_exchange(&msg->metrics, 0, 1)) {
++				char tr[12];
++				janus_http_random_string(12, (char *)&tr);
++				root = json_object();
++				json_object_set_new(root, "janus", json_string("metrics"));
++				json_object_set_new(root, "transaction", json_string(tr));
++				g_atomic_int_set(&msg->suspended, 1);
++				MHD_suspend_connection(msg->connection);
++				janus_refcount_increase(&ts->ref);
++				g_atomic_int_set(&msg->timeout_flag, 1);
++				msg->timeout = janus_http_request_timeout_create(ts, NULL, 10);
++				g_source_attach(msg->timeout, httpctx);
++				gateway->incoming_request(&janus_http_transport, ts, ts, TRUE, root, NULL);
++				ret = MHD_YES;
++			} else if(g_atomic_int_get(&msg->status) != 0 && msg->response != NULL) {
++				response = MHD_create_response_from_buffer(msg->resplen, msg->response, MHD_RESPMEM_MUST_COPY);
++				MHD_add_response_header(response, "Content-Type", g_atomic_int_get(&msg->status) == MHD_HTTP_OK ?
++					"text/plain; version=0.0.4; charset=utf-8" : "text/plain");
++				ret = MHD_queue_response(connection, g_atomic_int_get(&msg->status), response);
++				MHD_destroy_response(response);
++			} else {
++				ret = MHD_YES;
++			}
++		} else if(strcasecmp(method, "OPTIONS")) {
++			if(*upload_data_size != 0) {
++				*upload_data_size = 0;
++				ret = MHD_YES;
++				goto done;
++			}
++			response = MHD_create_response_from_buffer(0, NULL, MHD_RESPMEM_PERSISTENT);
++			ret = MHD_queue_response(connection, MHD_HTTP_METHOD_NOT_ALLOWED, response);
++			MHD_destroy_response(response);
++		}
++		goto done;
++	}
+ 	/* Get path components */
+ 	if(strcasecmp(url, admin_ws_path)) {
+ 		if(strnlen(admin_ws_path, 1 + 1) > 1) {
+@@ -2379,6 +2436,13 @@
+ 	return janus_http_return_success(ts, reply_text);
+ }
+
++static void janus_http_metrics_store(janus_http_msg *msg, guint status, const char *text) {
++	msg->response = g_strdup(text);
++	msg->resplen = strlen(text);
++	g_atomic_int_set(&msg->status, status);
++	MHD_resume_connection(msg->connection);
++}
++
+ /* Helper to handle timeouts */
+ void janus_http_timeout(janus_transport_session *ts, janus_http_session *session, gboolean lock_session) {
+ 	if(g_atomic_int_get(&ts->destroyed))
+@@ -2430,6 +2494,11 @@
+ 		janus_refcount_decrease(&session->ref);
+ 	} else {
+ 		/* Not a long poll, a request is taking way too much time */
++		if(g_atomic_int_get(&request->metrics)) {
++			janus_http_metrics_store(request, MHD_HTTP_SERVICE_UNAVAILABLE, "metrics collection timed out\n");
++			janus_refcount_decrease(&ts->ref);
++			return;
++		}
+ 		g_free(request->response);
+ 		request->response = NULL;
+ 		request->resplen = 0;

@@ -115,6 +115,7 @@ source=(
   "janus.plugin.audiobridge.participant-wait.patch"
   "janus.plugin.audiobridge.silent-share.patch"
   "janus.plugin.videoroom.substream-pli-when-ready.patch"
+  "janus.internal-metrics.patch"
   "621-carbonio-videoserver.sh"
   "carbonio-videoserver"
   "carbonio-videoserver-template.hcl"
@@ -142,6 +143,7 @@ sha256sums=(
   'c7262471779157ae11aa7e5bc855cdbddf89f83f8e098999e8d9cf8db74aaa26'
   '4a21684509dd343dcf0e623cdbca36d116e7974f3152b49a74ca69806a37a9a2'
   '3b20d19c152c3464bf381e4ca16e492df4bdc44e2b1b134e2b0307377393ec2c'
+  '6029cb71ceea0896fd5441e33fa88b31c77fe6c15c1e1113a528ff9bf5dd8b38'
   'c474d6228fa89a5ddb79a5fae444efd4fee8d7a24fc5e31c5a9d60022a6556c5'
   '7fb066fc10f9e5811c7c8e4c20e909a65b4ee2217d1e11752923d8627d1fdd45'
   'b97e3b26a5ef5d2b1813d57a54454ab87273cbde03d4a5f41c85fdb7ba504df5'
@@ -250,6 +252,7 @@ prepare() {
   patch -p1 <"${srcdir}/janus.plugin.audiobridge.participant-wait.patch"
   patch -p1 <"${srcdir}/janus.plugin.audiobridge.silent-share.patch"
   patch -p1 <"${srcdir}/janus.plugin.videoroom.substream-pli-when-ready.patch"
+  patch -p1 <"${srcdir}/janus.internal-metrics.patch"
 }
 
 build() {
