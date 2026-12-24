@@ -6,7 +6,7 @@ diff -ruN a/src/dtls.c b/src/dtls.c
  #include "rtcp.h"
  #include "events.h"
 +#include "metrics.h"
- 
+
  #include <openssl/err.h>
  #include <openssl/bn.h>
 @@ -1086,6 +1087,8 @@
@@ -17,7 +17,7 @@ diff -ruN a/src/dtls.c b/src/dtls.c
 +		janus_metrics_add(janus_metrics.dtls_failures, 1);
  	janus_ice_webrtc_hangup(handle, "DTLS alert");
  }
- 
+
 @@ -1177,6 +1180,7 @@
  		/* FIXME Should we really give up after 20 seconds waiting for DTLS? */
  		JANUS_LOG(LOG_ERR, "[%"SCNu64"] DTLS taking too much time for component %d in stream %d...\n",
@@ -42,7 +42,7 @@ diff -ruN a/src/ice.c b/src/ice.c
  #include "ip-utils.h"
  #include "events.h"
 +#include "metrics.h"
- 
+
  /* STUN server/port, if any */
  static char *janus_stun_server = NULL;
 @@ -1651,6 +1652,8 @@
@@ -62,11 +62,11 @@ diff -ruN a/src/ice.c b/src/ice.c
 +	if(janus_metrics_pc_down(&handle->has_pc, handle->pc_up_time))
  		g_atomic_int_dec_and_test(&pc_num);
  }
- 
+
 @@ -1915,8 +1918,44 @@
  	janus_refcount_decrease(&medium->ref);
  }
- 
+
 +static void janus_ice_metrics_value(guint64 *counter, guint64 *last, guint64 cur) {
 +	guint64 delta = (cur >= *last) ? cur - *last : cur;
 +	*last = cur;
@@ -181,7 +181,7 @@ diff -ruN a/src/ice.h b/src/ice.h
 @@ -311,6 +311,11 @@
  	guint32 nacks;
  } janus_ice_stats_info;
- 
+
 +typedef struct janus_ice_metrics_last {
 +	guint64 bytes[2], packets[2], nacks[2];
 +	gint64 lost[2];
@@ -214,8 +214,8 @@ diff -ruN a/src/janus.c b/src/janus.c
  #include "record.h"
  #include "events.h"
 +#include "metrics.h"
- 
- 
+
+
  #define JANUS_NAME				"Janus WebRTC Server"
 @@ -1319,6 +1320,7 @@
  			ret = janus_process_error(request, session_id, transaction_text, JANUS_ERROR_PLUGIN_ATTACH, "Couldn't attach to plugin: error '%d'", error);
@@ -777,9 +777,9 @@ diff -ruN a/src/plugins/janus_audiobridge.c b/src/plugins/janus_audiobridge.c
 --- a/src/plugins/janus_audiobridge.c
 +++ b/src/plugins/janus_audiobridge.c
 @@ -6418,6 +6418,55 @@
- 
+
  }
- 
+
 +static json_t *janus_audiobridge_metrics(void) {
 +	GPtrArray *snapshot = g_ptr_array_new();
 +	janus_mutex_lock(&rooms_mutex);
@@ -849,7 +849,7 @@ diff -ruN a/src/plugins/janus_videoroom.c b/src/plugins/janus_videoroom.c
 @@ -2698,8 +2698,10 @@
  		janus_refcount_decrease(&s->ref);
  }
- 
+
 +static volatile gint subscribers_num = 0;
  static void janus_videoroom_subscriber_free(const janus_refcount *s_ref) {
  	janus_videoroom_subscriber *s = janus_refcount_containerof(s_ref, janus_videoroom_subscriber, ref);
@@ -858,9 +858,9 @@ diff -ruN a/src/plugins/janus_videoroom.c b/src/plugins/janus_videoroom.c
  	g_free(s->room_id_str);
  	g_list_free_full(s->streams, (GDestroyNotify)(janus_videoroom_subscriber_stream_destroy));
 @@ -8646,6 +8648,56 @@
- 
+
  }
- 
+
 +static json_t *janus_videoroom_metrics(void) {
 +	GPtrArray *snapshot = g_ptr_array_new();
 +	janus_mutex_lock(&rooms_mutex);
@@ -1024,7 +1024,7 @@ diff -ruN a/src/transports/janus_http.c b/src/transports/janus_http.c
 @@ -2379,6 +2436,13 @@
  	return janus_http_return_success(ts, reply_text);
  }
- 
+
 +static void janus_http_metrics_store(janus_http_msg *msg, guint status, const char *text) {
 +	msg->response = g_strdup(text);
 +	msg->resplen = strlen(text);
